@@ -130,29 +130,47 @@ fn parse_csw(buf: &[u8; 13], expected_tag: u32) -> Result<u8, String> {
 }
 
 impl DeviceCtx {
-    /// Bulk send with 128 KB chunking.
+    /// Bulk send with 128 KB chunking. Retries once on timeout.
     fn bulk_send(&self, data: &[u8]) -> Result<(), String> {
         let mut offset = 0;
         while offset < data.len() {
             let chunk = std::cmp::min(MAX_BULK_CHUNK, data.len() - offset);
-            let sent = self
+            let result = self
                 .handle
-                .write_bulk(self.epout, &data[offset..offset + chunk], TIMEOUT)
-                .map_err(|e| format!("Bulk send failed at offset {offset}: {e}"))?;
+                .write_bulk(self.epout, &data[offset..offset + chunk], TIMEOUT);
+            let sent = match result {
+                Ok(n) => n,
+                Err(rusb::Error::Timeout) => {
+                    // Retry once
+                    self.handle
+                        .write_bulk(self.epout, &data[offset..offset + chunk], TIMEOUT)
+                        .map_err(|e| format!("Bulk send failed at offset {offset} after retry: {e}"))?
+                }
+                Err(e) => return Err(format!("Bulk send failed at offset {offset}: {e}")),
+            };
             offset += sent;
         }
         Ok(())
     }
 
-    /// Bulk receive.
+    /// Bulk receive. Retries once on timeout.
     fn bulk_recv(&self, total: usize) -> Result<Vec<u8>, String> {
         let mut buf = vec![0u8; total];
         let mut offset = 0;
         while offset < total {
-            let n = self
+            let result = self
                 .handle
-                .read_bulk(self.epin, &mut buf[offset..], TIMEOUT)
-                .map_err(|e| format!("Bulk recv failed at offset {offset}: {e}"))?;
+                .read_bulk(self.epin, &mut buf[offset..], TIMEOUT);
+            let n = match result {
+                Ok(n) => n,
+                Err(rusb::Error::Timeout) => {
+                    // Retry once
+                    self.handle
+                        .read_bulk(self.epin, &mut buf[offset..], TIMEOUT)
+                        .map_err(|e| format!("Bulk recv failed at offset {offset} after retry: {e}"))?
+                }
+                Err(e) => return Err(format!("Bulk recv failed at offset {offset}: {e}")),
+            };
             offset += n;
         }
         Ok(buf)
@@ -236,6 +254,24 @@ impl DeviceCtx {
         Ok(result)
     }
 
+    /// Write a single LBA chunk (up to MAX_LBA_SECTORS). Retries once on CSW error.
+    pub fn write_lba_raw(&self, sector: u32, count: u16, data: &[u8]) -> Result<(), String> {
+        let byte_len = count as u32 * 512;
+        let tag = gen_tag();
+        let cbw = build_cbw(tag, byte_len, FLAG_OUT, 10, 0x15, 0x00, sector, count);
+        let status = self.execute_write(&cbw, tag, data)?;
+        if status != 0 {
+            // Retry once
+            let tag = gen_tag();
+            let cbw = build_cbw(tag, byte_len, FLAG_OUT, 10, 0x15, 0x00, sector, count);
+            let status = self.execute_write(&cbw, tag, data)?;
+            if status != 0 {
+                return Err(format!("WriteLBA failed at sector {sector} after retry"));
+            }
+        }
+        Ok(())
+    }
+
     /// Write sectors to flash. Automatically chunks to MAX_LBA_SECTORS.
     pub fn write_lba(&self, sector: u32, data: &[u8]) -> Result<(), String> {
         let total_sectors = ((data.len() + 511) / 512) as u16;
@@ -244,19 +280,13 @@ impl DeviceCtx {
         let mut offset = 0usize;
         while remaining > 0 {
             let n = std::cmp::min(MAX_LBA_SECTORS, remaining);
-            let byte_len = n as u32 * 512;
-            let tag = gen_tag();
-            let cbw = build_cbw(tag, byte_len, FLAG_OUT, 10, 0x15, 0x00, addr, n);
-            // Ensure we send exactly n*512 bytes (zero-pad last chunk if needed)
-            let end = std::cmp::min(offset + byte_len as usize, data.len());
-            let mut chunk = vec![0u8; byte_len as usize];
+            let byte_len = n as usize * 512;
+            let end = std::cmp::min(offset + byte_len, data.len());
+            let mut chunk = vec![0u8; byte_len];
             chunk[..end - offset].copy_from_slice(&data[offset..end]);
-            let status = self.execute_write(&cbw, tag, &chunk)?;
-            if status != 0 {
-                return Err(format!("WriteLBA failed at sector {addr}"));
-            }
+            self.write_lba_raw(addr, n, &chunk)?;
             addr += n as u32;
-            offset += byte_len as usize;
+            offset += byte_len;
             remaining -= n;
         }
         Ok(())

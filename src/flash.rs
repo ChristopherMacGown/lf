@@ -1,22 +1,73 @@
 // High-level flash orchestration
 
 use crate::firmware::{Firmware, FirmwareEntry};
-use crate::usb_protocol::DeviceCtx;
+use crate::usb_protocol::{DeviceCtx, FlashInfo};
+use std::io::{self, Write};
 
-fn write_partition(dev: &DeviceCtx, fw: &Firmware, entry: &FirmwareEntry) -> Result<(), String> {
-    let sector_count = (entry.data_size as usize + 511) / 512;
-    println!(
-        "Writing {} to sector 0x{:08x} ({} bytes)...",
-        entry.name, entry.flash_offset, entry.data_size
+const MAX_LBA_SECTORS: u32 = 16384;
+
+fn print_progress(name: &str, written: u32, total: u32) {
+    let pct = if total == 0 {
+        100
+    } else {
+        (written as u64 * 100 / total as u64) as u32
+    };
+    let bar_width = 20;
+    let filled = (pct as usize * bar_width / 100).min(bar_width);
+    let empty = bar_width - filled;
+    print!(
+        "\rWriting {} [{}{}] {}% ({}/{} sectors)",
+        name,
+        "=".repeat(filled),
+        " ".repeat(empty),
+        pct,
+        written,
+        total
     );
+    let _ = io::stdout().flush();
+}
+
+fn write_partition(
+    dev: &DeviceCtx,
+    fw: &Firmware,
+    entry: &FirmwareEntry,
+    flash_info: &FlashInfo,
+) -> Result<(), String> {
+    // Check partition fits on flash
+    if entry.flash_offset != 0xFFFFFFFF {
+        let available = flash_info
+            .sector_total
+            .saturating_sub(entry.flash_offset) as u64
+            * 512;
+        if entry.data_size as u64 > available {
+            return Err(format!(
+                "Partition {} too large for flash",
+                entry.name
+            ));
+        }
+    }
+
+    let sector_count = ((entry.data_size as usize + 511) / 512) as u32;
 
     // Build sector-aligned buffer (zero-padded)
     let data = fw.entry_data(entry);
-    let mut buf = vec![0u8; sector_count * 512];
+    let mut buf = vec![0u8; sector_count as usize * 512];
     buf[..data.len()].copy_from_slice(data);
 
-    dev.write_lba(entry.flash_offset, &buf)?;
-
+    // Write in chunks with progress
+    let mut written: u32 = 0;
+    let mut addr = entry.flash_offset;
+    let mut offset = 0usize;
+    while written < sector_count {
+        let n = std::cmp::min(MAX_LBA_SECTORS, sector_count - written) as u16;
+        let byte_len = n as usize * 512;
+        dev.write_lba_raw(addr, n, &buf[offset..offset + byte_len])?;
+        written += n as u32;
+        addr += n as u32;
+        offset += byte_len;
+        print_progress(&entry.name, written, sector_count);
+    }
+    println!();
     println!("  Done: {} ({} sectors written)", entry.name, sector_count);
     Ok(())
 }
@@ -44,7 +95,7 @@ pub fn upgrade_firmware(dev: &DeviceCtx, fw: &Firmware) -> Result<(), String> {
     // Write "parameter" (or "env") partition first
     for entry in &fw.entries {
         if (entry.name == "parameter" || entry.name == "env") && should_write(entry) {
-            write_partition(dev, fw, entry)?;
+            write_partition(dev, fw, entry, &flash_info)?;
             break;
         }
     }
@@ -57,7 +108,7 @@ pub fn upgrade_firmware(dev: &DeviceCtx, fw: &Firmware) -> Result<(), String> {
         if !should_write(entry) {
             continue;
         }
-        write_partition(dev, fw, entry)?;
+        write_partition(dev, fw, entry, &flash_info)?;
     }
 
     dev.reset_device(0x00)?;

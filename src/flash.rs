@@ -69,6 +69,22 @@ fn write_partition(
     }
     println!();
 
+    // Wait for flash controller to finish background operations before reading back
+    for attempt in 1..=30 {
+        match dev.test_unit_ready() {
+            Ok(true) => break,
+            _ => {
+                if attempt == 30 {
+                    return Err(format!(
+                        "Flash controller not ready after writing {}",
+                        entry.name
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+
     // Verify: read back and compare
     eprint!("  Verifying {}...", entry.name);
     let _ = io::stderr().flush();

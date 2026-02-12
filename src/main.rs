@@ -127,7 +127,7 @@ fn cmd_flash(args: &[String], serial: Option<&str>) {
     print_device(&dev);
 
     let dev = if dev.maskrom {
-        let boot_data = match &fw.boot_data {
+        let boot_data = match fw.boot_data() {
             Some(d) => d,
             None => {
                 eprintln!("Device in maskrom mode but firmware has no boot section");

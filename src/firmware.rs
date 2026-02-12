@@ -40,32 +40,45 @@ pub struct FirmwareEntry {
 }
 
 pub struct Firmware {
-    pub boot_data: Option<Vec<u8>>,
+    data: Vec<u8>,
+    boot_range: Option<std::ops::Range<usize>>,
+    rkaf_range: std::ops::Range<usize>,
     pub rkfw_header: Option<RkfwHeader>,
-    pub rkaf_data: Vec<u8>,
     pub model: String,
     pub manufacturer: String,
     pub entries: Vec<FirmwareEntry>,
 }
 
 impl Firmware {
+    pub fn boot_data(&self) -> Option<&[u8]> {
+        self.boot_range.as_ref().map(|r| &self.data[r.clone()])
+    }
+
+    fn rkaf_data(&self) -> &[u8] {
+        &self.data[self.rkaf_range.clone()]
+    }
+
     /// Get the raw data for a partition entry.
     pub fn entry_data(&self, entry: &FirmwareEntry) -> &[u8] {
+        let rkaf = self.rkaf_data();
         let start = entry.data_offset as usize;
         let end = start + entry.data_size as usize;
-        &self.rkaf_data[start..end]
+        &rkaf[start..end]
     }
 }
 
 pub fn parse_firmware(path: &Path) -> Result<Firmware, String> {
     let data = fs::read(path).map_err(|e| format!("Failed to read firmware file: {e}"))?;
+    parse_firmware_data(data)
+}
 
+fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware, String> {
     if data.len() < 4 {
         return Err("Firmware file too small".to_string());
     }
 
     let tag = &data[0..4];
-    let (boot_data, rkfw_header, rkaf_data) = if tag == b"RKFW" {
+    let (boot_range, rkfw_header, rkaf_range) = if tag == b"RKFW" {
         if data.len() < RKFW_HEADER_SIZE {
             return Err("RKFW header truncated".to_string());
         }
@@ -83,36 +96,36 @@ pub fn parse_firmware(path: &Path) -> Result<Firmware, String> {
         if bo + bs > data.len() {
             return Err("RKFW boot section extends past end of file".to_string());
         }
-        let boot = data[bo..bo + bs].to_vec();
 
         let fo = hdr.fw_offset as usize;
         let fs = hdr.fw_size as usize;
         if fo + fs > data.len() {
             return Err("RKFW firmware section extends past end of file".to_string());
         }
-        let rkaf = data[fo..fo + fs].to_vec();
 
-        if rkaf.len() < 4 || &rkaf[0..4] != b"RKAF" {
+        if fs < 4 || &data[fo..fo + 4] != b"RKAF" {
             return Err("Embedded RKAF has invalid signature".to_string());
         }
 
-        (Some(boot), Some(hdr), rkaf)
+        (Some(bo..bo + bs), Some(hdr), fo..fo + fs)
     } else if tag == b"RKAF" {
-        (None, None, data)
+        (None, None, 0..data.len())
     } else {
         return Err("Invalid firmware file format".to_string());
     };
 
-    if rkaf_data.len() < RKAF_HEADER_SIZE {
+    let rkaf = &data[rkaf_range.clone()];
+
+    if rkaf.len() < RKAF_HEADER_SIZE {
         return Err("RKAF header truncated".to_string());
     }
 
-    let model = read_cstring(&rkaf_data, 0x08, 64);
-    let manufacturer = read_cstring(&rkaf_data, 0x48, 64);
-    let entry_count = read_le32(&rkaf_data, 0x88) as usize;
+    let model = read_cstring(rkaf, 0x08, 64);
+    let manufacturer = read_cstring(rkaf, 0x48, 64);
+    let entry_count = read_le32(rkaf, 0x88) as usize;
 
     let entries_end = RKAF_HEADER_SIZE + entry_count * RKAF_ENTRY_SIZE;
-    if entries_end > rkaf_data.len() {
+    if entries_end > rkaf.len() {
         return Err("RKAF entry table extends past end of data".to_string());
     }
 
@@ -124,19 +137,20 @@ pub fn parse_firmware(path: &Path) -> Result<Firmware, String> {
     for i in 0..entry_count {
         let base = RKAF_HEADER_SIZE + i * RKAF_ENTRY_SIZE;
         entries.push(FirmwareEntry {
-            name: read_cstring(&rkaf_data, base, 32),
-            path: read_cstring(&rkaf_data, base + 0x20, 64),
-            data_offset: read_le32(&rkaf_data, base + 0x60),
-            flash_offset: read_le32(&rkaf_data, base + 0x64),
-            padded_size: read_le32(&rkaf_data, base + 0x68),
-            data_size: read_le32(&rkaf_data, base + 0x6C),
+            name: read_cstring(rkaf, base, 32),
+            path: read_cstring(rkaf, base + 0x20, 64),
+            data_offset: read_le32(rkaf, base + 0x60),
+            flash_offset: read_le32(rkaf, base + 0x64),
+            padded_size: read_le32(rkaf, base + 0x68),
+            data_size: read_le32(rkaf, base + 0x6C),
         });
     }
 
     Ok(Firmware {
-        boot_data,
+        data,
+        boot_range,
+        rkaf_range,
         rkfw_header,
-        rkaf_data,
         model,
         manufacturer,
         entries,

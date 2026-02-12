@@ -252,19 +252,19 @@ impl DeviceCtx {
     }
 
     /// Read sectors from flash. Automatically chunks to MAX_LBA_SECTORS.
-    pub fn read_lba(&self, sector: u32, total_sectors: u16) -> Result<Vec<u8>, String> {
+    pub fn read_lba(&self, sector: u32, total_sectors: u32) -> Result<Vec<u8>, String> {
         let mut result = Vec::with_capacity(total_sectors as usize * 512);
         let mut remaining = total_sectors;
         let mut addr = sector;
         while remaining > 0 {
-            let n = std::cmp::min(MAX_LBA_SECTORS, remaining);
+            let n = std::cmp::min(MAX_LBA_SECTORS as u32, remaining) as u16;
             let byte_len = n as u32 * 512;
             let tag = gen_tag();
             let cbw = build_cbw(tag, byte_len, FLAG_IN, 10, 0x14, 0x00, addr, n);
             let data = self.execute_read(&cbw, tag, byte_len as usize)?;
             result.extend_from_slice(&data);
             addr += n as u32;
-            remaining -= n;
+            remaining -= n as u32;
         }
         Ok(result)
     }
@@ -307,11 +307,11 @@ impl DeviceCtx {
         Ok(())
     }
 
-    pub fn erase_lba(&self, sector: u32, total_sectors: u16) -> Result<(), String> {
+    pub fn erase_lba(&self, sector: u32, total_sectors: u32) -> Result<(), String> {
         let mut remaining = total_sectors;
         let mut addr = sector;
         while remaining > 0 {
-            let n = std::cmp::min(MAX_LBA_SECTORS, remaining);
+            let n = std::cmp::min(MAX_LBA_SECTORS as u32, remaining) as u16;
             let tag = gen_tag();
             let cbw = build_cbw(tag, 0, FLAG_OUT, 10, 0x25, 0x00, addr, n);
             let status = self.execute_nodata(&cbw, tag)?;
@@ -319,7 +319,7 @@ impl DeviceCtx {
                 return Err(format!("EraseLBA failed at sector {addr}"));
             }
             addr += n as u32;
-            remaining -= n;
+            remaining -= n as u32;
         }
         Ok(())
     }
@@ -584,7 +584,7 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
     Ok(devices)
 }
 
-pub fn open_device() -> Result<DeviceCtx, String> {
+pub fn open_device(serial_filter: Option<&str>) -> Result<DeviceCtx, String> {
     let ctx = Context::new().map_err(|e| format!("Failed to init libusb: {e}"))?;
 
     for device in ctx
@@ -609,6 +609,24 @@ pub fn open_device() -> Result<DeviceCtx, String> {
         let handle = device
             .open()
             .map_err(|e| format!("Failed to open device: {e}"))?;
+
+        // Check serial filter before claiming interface
+        if let Some(filter) = serial_filter {
+            let serial_match = handle
+                .read_languages(Duration::from_millis(200))
+                .ok()
+                .and_then(|langs| langs.first().copied())
+                .and_then(|lang| {
+                    handle
+                        .read_serial_number_string(lang, &desc, Duration::from_millis(200))
+                        .ok()
+                })
+                .map(|s| s == filter)
+                .unwrap_or(false);
+            if !serial_match {
+                continue;
+            }
+        }
 
         // Find bulk endpoints
         let config = device
@@ -677,4 +695,25 @@ pub fn open_device() -> Result<DeviceCtx, String> {
     }
 
     Err("No Rockchip device found. Is the device connected and in maskrom/loader mode?".to_string())
+}
+
+/// Poll USB bus until a maskrom/loader device appears, with timeout.
+pub fn wait_for_device(
+    serial_filter: Option<&str>,
+    timeout_secs: u64,
+) -> Result<DeviceCtx, String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match open_device(serial_filter) {
+            Ok(dev) => return Ok(dev),
+            Err(_) if std::time::Instant::now() < deadline => {
+                eprint!("\rWaiting for device to appear (attempt {attempt})...");
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }

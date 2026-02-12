@@ -1,7 +1,10 @@
 mod adb;
+mod build;
 mod crc16;
+mod devices;
 mod firmware;
 mod flash;
+mod loader;
 mod rc4;
 mod usb_protocol;
 
@@ -30,6 +33,11 @@ enum Command {
     Firmware {
         #[command(subcommand)]
         action: FirmwareAction,
+    },
+    /// Build firmware image from components
+    Build {
+        #[command(subcommand)]
+        action: BuildAction,
     },
     /// Flash firmware to device
     Flash { file: String },
@@ -90,6 +98,46 @@ enum SerialAction {
 enum FirmwareAction {
     /// Show firmware image contents
     Info { file: String },
+}
+
+#[derive(Subcommand)]
+enum BuildAction {
+    /// Build firmware from package-file
+    Pack {
+        /// Path to package-file
+        package_file: String,
+        /// Base directory containing image files
+        #[arg(long, default_value = ".")]
+        base_dir: String,
+        /// Output file path
+        #[arg(short, long, default_value = "update.img")]
+        output: String,
+        /// Device profile name (e.g., pico-pro-max, pico-mini, pico-pi)
+        #[arg(long)]
+        device: Option<String>,
+        /// Model name (defaults to device profile if provided)
+        #[arg(long)]
+        model: Option<String>,
+        /// Manufacturer name
+        #[arg(long, default_value = "Luckfox")]
+        manufacturer: String,
+        /// Chip type (0x36 for RV1106/RV1103, auto-detected from device if provided)
+        #[arg(long)]
+        chip_type: Option<u32>,
+    },
+    /// Build download.bin from RKBOOT .ini
+    Loader {
+        /// Path to RKBOOT .ini file
+        rkboot_ini: String,
+        /// Base directory for rkbin (contains bin/rv11/ subdirectory)
+        #[arg(long, default_value = ".")]
+        rkbin_base: String,
+        /// Output file path
+        #[arg(short, long, default_value = "download.bin")]
+        output: String,
+    },
+    /// List available device profiles
+    ListDevices,
 }
 
 /// For each serial, return the shortest prefix that uniquely identifies it
@@ -203,6 +251,133 @@ fn load_firmware(path: &str) -> firmware::Firmware {
 fn cmd_firmware_info(file: &str) {
     let fw = load_firmware(file);
     print_firmware_info(&fw);
+}
+
+fn cmd_build_pack(
+    package_file: &str,
+    base_dir: &str,
+    output: &str,
+    device_name: Option<&str>,
+    model_opt: Option<&str>,
+    manufacturer: &str,
+    chip_type_opt: Option<u32>,
+) {
+    let package_path = Path::new(package_file);
+    let base_path = Path::new(base_dir);
+    let output_path = Path::new(output);
+
+    // Load device profile if provided
+    let device_profile = device_name.and_then(|name| {
+        devices::get_device(name).or_else(|| {
+            eprintln!("Unknown device: {name}");
+            eprintln!("Available devices:");
+            for d in devices::list_devices() {
+                eprintln!("  {d}");
+            }
+            std::process::exit(1);
+        })
+    });
+
+    // Determine model, chip type, and partition offsets
+    let model = model_opt
+        .or_else(|| device_profile.map(|d| d.name))
+        .unwrap_or("Luckfox");
+
+    let chip_type = chip_type_opt.unwrap_or_else(|| {
+        // Both RV1103 and RV1106 use chip code 0x36 (RK1106) for rkImageMaker
+        0x36
+    });
+
+    let partition_offsets = device_profile.map(devices::partition_map);
+
+    println!("Building firmware from {}", package_file);
+    println!("  Base directory: {}", base_dir);
+    if let Some(ref dev) = device_profile {
+        println!("  Device: {} ({:?}, {:?})", dev.name, dev.soc, dev.boot_medium);
+        println!("  Flash: {} MB", dev.flash_mb.map(|m| m.to_string()).unwrap_or_else(|| "SD Card".to_string()));
+    }
+    println!("  Model: {}", model);
+    println!("  Manufacturer: {}", manufacturer);
+    println!("  Chip type: 0x{:02x}", chip_type);
+
+    let fw_data = match build::build_firmware_from_package(
+        package_path,
+        base_path,
+        model,
+        manufacturer,
+        chip_type,
+        partition_offsets.as_ref(),
+    ) {
+        Ok(data) => data,
+        Err(e) => {
+            eprintln!("Build failed: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(e) = build::write_file(output_path, &fw_data) {
+        eprintln!("Failed to write output: {e}");
+        std::process::exit(1);
+    }
+
+    println!("Firmware written to {} ({} bytes)", output, fw_data.len());
+}
+
+fn cmd_build_list_devices() {
+    println!("Available device profiles:");
+    for device in devices::DEVICES {
+        let flash_str = device
+            .flash_mb
+            .map(|mb| format!("{mb} MB"))
+            .unwrap_or_else(|| "SD Card".to_string());
+        println!(
+            "  {:16} - {:?} {:?}, {} RAM, {} flash, {}",
+            device.name,
+            device.soc,
+            device.boot_medium,
+            format!("{} MB", device.ram_mb),
+            flash_str,
+            device.dts
+        );
+    }
+}
+
+fn cmd_build_loader(rkboot_ini: &str, rkbin_base: &str, output: &str) {
+    let rkboot_path = Path::new(rkboot_ini);
+    let rkbin_path = Path::new(rkbin_base);
+    let output_path = Path::new(output);
+
+    println!("Building download.bin from {}", rkboot_ini);
+    println!("  rkbin base: {}", rkbin_base);
+
+    let config = match loader::parse_rkboot(rkboot_path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("Failed to parse RKBOOT file: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    println!("  Chip: {}", config.chip_name);
+    println!("  Version: {}.{}", config.version_major, config.version_minor);
+    println!("  CODE471 entries: {}", config.code471_entries.len());
+    println!("  CODE472 entries: {}", config.code472_entries.len());
+    println!("  LOADER entries: {}", config.loader_entries.len());
+
+    let download_data = match loader::build_download_bin(&config, rkbin_path) {
+        Ok(data) => data,
+        Err(e) => {
+            eprintln!("Failed to build download.bin: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(e) = build::write_file(output_path, &download_data) {
+        eprintln!("Failed to write output: {e}");
+        std::process::exit(1);
+    }
+
+    println!("Download loader written to {} ({} bytes)", output, download_data.len());
 }
 
 fn open_or_die(path: Option<&str>, serial: Option<&str>) -> usb_protocol::DeviceCtx {
@@ -494,6 +669,31 @@ fn main() {
         },
         Command::Firmware { action } => match action {
             FirmwareAction::Info { file } => cmd_firmware_info(&file),
+        },
+        Command::Build { action } => match action {
+            BuildAction::Pack {
+                package_file,
+                base_dir,
+                output,
+                device,
+                model,
+                manufacturer,
+                chip_type,
+            } => cmd_build_pack(
+                &package_file,
+                &base_dir,
+                &output,
+                device.as_deref(),
+                model.as_deref(),
+                &manufacturer,
+                chip_type.clone(),
+            ),
+            BuildAction::Loader {
+                rkboot_ini,
+                rkbin_base,
+                output,
+            } => cmd_build_loader(&rkboot_ini, &rkbin_base, &output),
+            BuildAction::ListDevices => cmd_build_list_devices(),
         },
         Command::Flash { file } => cmd_flash(&file, device),
         Command::Read {

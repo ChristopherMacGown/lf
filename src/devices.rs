@@ -1,0 +1,299 @@
+// Device profiles for Luckfox Pico variants
+
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocType {
+    RV1103,
+    RV1106,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootMedium {
+    SpiNand,
+    SdCard,
+}
+
+#[derive(Debug, Clone)]
+pub struct PartitionLayout {
+    pub name: &'static str,
+    pub sector_offset: u32, // 512-byte sectors
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceProfile {
+    pub name: &'static str,
+    pub soc: SocType,
+    pub boot_medium: BootMedium,
+    pub ram_mb: u32,
+    pub flash_mb: Option<u32>, // None for SD Card (variable)
+    pub dts: &'static str,
+    pub partitions: &'static [PartitionLayout],
+    pub cma_mb: u32, // CMA heap size (1 for headless, 24 for RV1103 camera, 66 for RV1106 ISP)
+
+    // Blob references (relative to rkbin base)
+    pub ddr_blob: &'static str,
+    pub usbplug_blob: &'static str,
+    pub spl_blob: &'static str,
+    pub hpmcu_blob: Option<&'static str>,
+}
+
+// RV1106 SPI-NAND partition layout (256 MB flash)
+const RV1106_NAND_PARTITIONS: &[PartitionLayout] = &[
+    PartitionLayout { name: "env", sector_offset: 0x00000000 },
+    PartitionLayout { name: "idblock", sector_offset: 0x00000200 },
+    PartitionLayout { name: "uboot", sector_offset: 0x00000400 },
+    PartitionLayout { name: "vnvm", sector_offset: 0x00000800 },
+    PartitionLayout { name: "boot", sector_offset: 0x00000C00 },
+    PartitionLayout { name: "oem", sector_offset: 0x00002C00 },
+    PartitionLayout { name: "userdata", sector_offset: 0x00011C00 },
+    PartitionLayout { name: "rootfs", sector_offset: 0x00016C00 },
+];
+
+// RV1103 SPI-NAND partition layout (128 MB flash)
+const RV1103_NAND_PARTITIONS: &[PartitionLayout] = &[
+    PartitionLayout { name: "env", sector_offset: 0x00000000 },
+    PartitionLayout { name: "idblock", sector_offset: 0x00000200 },
+    PartitionLayout { name: "uboot", sector_offset: 0x00000400 },
+    PartitionLayout { name: "vnvm", sector_offset: 0x00000800 },
+    PartitionLayout { name: "boot", sector_offset: 0x00000C00 },
+    PartitionLayout { name: "oem", sector_offset: 0x00002C00 },
+    PartitionLayout { name: "userdata", sector_offset: 0x00011C00 },
+    PartitionLayout { name: "rootfs", sector_offset: 0x00014C00 },
+];
+
+// SD Card partition layout (common for both SoCs)
+const SDCARD_PARTITIONS: &[PartitionLayout] = &[
+    PartitionLayout { name: "env", sector_offset: 0x00000000 },
+    PartitionLayout { name: "idblock", sector_offset: 0x00000040 },
+    PartitionLayout { name: "uboot", sector_offset: 0x00000440 },
+    PartitionLayout { name: "boot", sector_offset: 0x00000840 },
+    PartitionLayout { name: "oem", sector_offset: 0x00010840 },
+    PartitionLayout { name: "userdata", sector_offset: 0x00110840 },
+    PartitionLayout { name: "rootfs", sector_offset: 0x00190840 },
+];
+
+pub const DEVICES: &[DeviceProfile] = &[
+    // RV1103 devices
+    DeviceProfile {
+        name: "pico",
+        soc: SocType::RV1103,
+        boot_medium: BootMedium::SdCard,
+        ram_mb: 64,
+        flash_mb: None,
+        dts: "rv1103g-luckfox-pico.dts",
+        partitions: SDCARD_PARTITIONS,
+        cma_mb: 1,
+        ddr_blob: "bin/rv11/rv1103b_ddr_924MHz_v1.05.bin",
+        usbplug_blob: "bin/rv11/rv1103b_usbplug_v1.00.bin",
+        spl_blob: "bin/rv11/rv1103b_spl_v1.00.bin",
+        hpmcu_blob: None,
+    },
+    DeviceProfile {
+        name: "pico-mini",
+        soc: SocType::RV1103,
+        boot_medium: BootMedium::SpiNand,
+        ram_mb: 64,
+        flash_mb: Some(128),
+        dts: "rv1103g-luckfox-pico-mini.dts",
+        partitions: RV1103_NAND_PARTITIONS,
+        cma_mb: 24,
+        ddr_blob: "bin/rv11/rv1103b_ddr_924MHz_v1.05.bin",
+        usbplug_blob: "bin/rv11/rv1103b_usbplug_v1.00.bin",
+        spl_blob: "bin/rv11/rv1103b_spl_v1.00.bin",
+        hpmcu_blob: Some("bin/rv11/rv1103b_hpmcu_tb_v1.00.bin"),
+    },
+    DeviceProfile {
+        name: "pico-mini-b",
+        soc: SocType::RV1103,
+        boot_medium: BootMedium::SpiNand,
+        ram_mb: 64,
+        flash_mb: Some(128),
+        dts: "rv1103g-luckfox-pico-mini.dts",
+        partitions: RV1103_NAND_PARTITIONS,
+        cma_mb: 24,
+        ddr_blob: "bin/rv11/rv1103b_ddr_924MHz_v1.05.bin",
+        usbplug_blob: "bin/rv11/rv1103b_usbplug_v1.00.bin",
+        spl_blob: "bin/rv11/rv1103b_spl_v1.00.bin",
+        hpmcu_blob: Some("bin/rv11/rv1103b_hpmcu_tb_v1.00.bin"),
+    },
+    DeviceProfile {
+        name: "pico-plus",
+        soc: SocType::RV1103,
+        boot_medium: BootMedium::SpiNand,
+        ram_mb: 64,
+        flash_mb: Some(128),
+        dts: "rv1103g-luckfox-pico-plus.dts",
+        partitions: RV1103_NAND_PARTITIONS,
+        cma_mb: 24,
+        ddr_blob: "bin/rv11/rv1103b_ddr_924MHz_v1.05.bin",
+        usbplug_blob: "bin/rv11/rv1103b_usbplug_v1.00.bin",
+        spl_blob: "bin/rv11/rv1103b_spl_v1.00.bin",
+        hpmcu_blob: Some("bin/rv11/rv1103b_hpmcu_tb_v1.00.bin"),
+    },
+    DeviceProfile {
+        name: "pico-webbee",
+        soc: SocType::RV1103,
+        boot_medium: BootMedium::SpiNand, // Can also be SD, but default to NAND
+        ram_mb: 64,
+        flash_mb: Some(128),
+        dts: "rv1103g-luckfox-pico-webbee.dts",
+        partitions: RV1103_NAND_PARTITIONS,
+        cma_mb: 1, // Headless networking device
+        ddr_blob: "bin/rv11/rv1103b_ddr_924MHz_v1.05.bin",
+        usbplug_blob: "bin/rv11/rv1103b_usbplug_v1.00.bin",
+        spl_blob: "bin/rv11/rv1103b_spl_v1.00.bin",
+        hpmcu_blob: None,
+    },
+
+    // RV1106 devices
+    DeviceProfile {
+        name: "pico-zero",
+        soc: SocType::RV1106,
+        boot_medium: BootMedium::SdCard,
+        ram_mb: 256,
+        flash_mb: None,
+        dts: "rv1106g-luckfox-pico-zero.dts",
+        partitions: SDCARD_PARTITIONS,
+        cma_mb: 1,
+        ddr_blob: "bin/rv11/rv1106_ddr_924MHz_tb_v1.15.bin",
+        usbplug_blob: "bin/rv11/rv1106_usbplug_v1.09.bin",
+        spl_blob: "bin/rv11/rv1106_spl_spi_nand_tb_v1.00.bin",
+        hpmcu_blob: None,
+    },
+    DeviceProfile {
+        name: "pico-pro-max",
+        soc: SocType::RV1106,
+        boot_medium: BootMedium::SpiNand,
+        ram_mb: 256,
+        flash_mb: Some(256),
+        dts: "rv1106g-luckfox-pico-pro-max.dts",
+        partitions: RV1106_NAND_PARTITIONS,
+        cma_mb: 66,
+        ddr_blob: "bin/rv11/rv1106_ddr_924MHz_tb_v1.15.bin",
+        usbplug_blob: "bin/rv11/rv1106_usbplug_v1.09.bin",
+        spl_blob: "bin/rv11/rv1106_spl_spi_nand_tb_v1.00.bin",
+        hpmcu_blob: Some("bin/rv11/rv1106_hpmcu_tb_v1.01.bin"),
+    },
+    DeviceProfile {
+        name: "pico-ultra",
+        soc: SocType::RV1106,
+        boot_medium: BootMedium::SpiNand,
+        ram_mb: 256,
+        flash_mb: Some(256),
+        dts: "rv1106g-luckfox-pico-ultra.dts",
+        partitions: RV1106_NAND_PARTITIONS,
+        cma_mb: 66,
+        ddr_blob: "bin/rv11/rv1106_ddr_924MHz_tb_v1.15.bin",
+        usbplug_blob: "bin/rv11/rv1106_usbplug_v1.09.bin",
+        spl_blob: "bin/rv11/rv1106_spl_spi_nand_tb_v1.00.bin",
+        hpmcu_blob: Some("bin/rv11/rv1106_hpmcu_tb_v1.01.bin"),
+    },
+    DeviceProfile {
+        name: "pico-ultra-w",
+        soc: SocType::RV1106,
+        boot_medium: BootMedium::SpiNand,
+        ram_mb: 256,
+        flash_mb: Some(256),
+        dts: "rv1106g-luckfox-pico-ultra-w.dts",
+        partitions: RV1106_NAND_PARTITIONS,
+        cma_mb: 66,
+        ddr_blob: "bin/rv11/rv1106_ddr_924MHz_tb_v1.15.bin",
+        usbplug_blob: "bin/rv11/rv1106_usbplug_v1.09.bin",
+        spl_blob: "bin/rv11/rv1106_spl_spi_nand_tb_v1.00.bin",
+        hpmcu_blob: Some("bin/rv11/rv1106_hpmcu_tb_v1.01.bin"),
+    },
+    DeviceProfile {
+        name: "pico-pi",
+        soc: SocType::RV1106,
+        boot_medium: BootMedium::SdCard,
+        ram_mb: 256,
+        flash_mb: None,
+        dts: "rv1106g-luckfox-pico-pi.dts",
+        partitions: SDCARD_PARTITIONS,
+        cma_mb: 1,
+        ddr_blob: "bin/rv11/rv1106_ddr_924MHz_tb_v1.15.bin",
+        usbplug_blob: "bin/rv11/rv1106_usbplug_v1.09.bin",
+        spl_blob: "bin/rv11/rv1106_spl_spi_nand_tb_v1.00.bin",
+        hpmcu_blob: None,
+    },
+    DeviceProfile {
+        name: "pico-pi-w",
+        soc: SocType::RV1106,
+        boot_medium: BootMedium::SdCard,
+        ram_mb: 256,
+        flash_mb: None,
+        dts: "rv1106g-luckfox-pico-pi-w.dts",
+        partitions: SDCARD_PARTITIONS,
+        cma_mb: 1,
+        ddr_blob: "bin/rv11/rv1106_ddr_924MHz_tb_v1.15.bin",
+        usbplug_blob: "bin/rv11/rv1106_usbplug_v1.09.bin",
+        spl_blob: "bin/rv11/rv1106_spl_spi_nand_tb_v1.00.bin",
+        hpmcu_blob: None,
+    },
+];
+
+pub fn get_device(name: &str) -> Option<&'static DeviceProfile> {
+    DEVICES.iter().find(|d| d.name == name)
+}
+
+pub fn list_devices() -> Vec<&'static str> {
+    DEVICES.iter().map(|d| d.name).collect()
+}
+
+/// Build a partition name -> sector offset map for a device
+pub fn partition_map(profile: &DeviceProfile) -> HashMap<String, u32> {
+    profile
+        .partitions
+        .iter()
+        .map(|p| (p.name.to_string(), p.sector_offset))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_devices_loadable() {
+        for name in list_devices() {
+            let dev = get_device(name).unwrap();
+            assert_eq!(dev.name, name);
+        }
+    }
+
+    #[test]
+    fn device_count() {
+        assert_eq!(DEVICES.len(), 11);
+    }
+
+    #[test]
+    fn rv1106_nand_partitions() {
+        let dev = get_device("pico-pro-max").unwrap();
+        assert_eq!(dev.soc, SocType::RV1106);
+        assert_eq!(dev.boot_medium, BootMedium::SpiNand);
+        assert_eq!(dev.flash_mb, Some(256));
+
+        let pmap = partition_map(dev);
+        assert_eq!(pmap.get("rootfs"), Some(&0x00016C00));
+        assert_eq!(pmap.get("boot"), Some(&0x00000C00));
+    }
+
+    #[test]
+    fn rv1103_nand_partitions() {
+        let dev = get_device("pico-mini").unwrap();
+        assert_eq!(dev.soc, SocType::RV1103);
+        assert_eq!(dev.boot_medium, BootMedium::SpiNand);
+        assert_eq!(dev.flash_mb, Some(128));
+
+        let pmap = partition_map(dev);
+        assert_eq!(pmap.get("rootfs"), Some(&0x00014C00));
+    }
+
+    #[test]
+    fn sdcard_partitions() {
+        let dev = get_device("pico-pi").unwrap();
+        assert_eq!(dev.boot_medium, BootMedium::SdCard);
+        assert_eq!(dev.flash_mb, None);
+    }
+}

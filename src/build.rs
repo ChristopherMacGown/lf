@@ -1,0 +1,392 @@
+// Firmware image building (RKAF packing + RKFW wrapping)
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+const RKFW_HEADER_SIZE: usize = 102;
+const RKAF_HEADER_SIZE: usize = 140;
+const RKAF_ENTRY_SIZE: usize = 112;
+
+pub struct PackageEntry {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// Parse a Rockchip package-file format.
+/// Each line: "partition_name<TAB>image_path"
+/// Special entries: "package-file", "bootloader", "parameter"
+pub fn parse_package_file(path: &Path) -> Result<Vec<PackageEntry>, String> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read package-file: {e}"))?;
+
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() != 2 {
+            return Err(format!("Invalid package-file line: {line}"));
+        }
+
+        entries.push(PackageEntry {
+            name: parts[0].to_string(),
+            path: PathBuf::from(parts[1]),
+        });
+    }
+
+    Ok(entries)
+}
+
+/// Build an RKAF image from partition entries.
+/// Returns the complete RKAF data ready to write or embed in RKFW.
+pub fn build_rkaf(
+    model: &str,
+    manufacturer: &str,
+    entries: &[(String, PathBuf, u32)], // (name, path, flash_offset)
+    base_dir: &Path,
+) -> Result<Vec<u8>, String> {
+    if entries.is_empty() {
+        return Err("No partition entries provided".to_string());
+    }
+
+    // Calculate data offset (after header + all entry descriptors)
+    let data_start = RKAF_HEADER_SIZE + entries.len() * RKAF_ENTRY_SIZE;
+
+    // Read all partition data and track offsets
+    let mut partition_data = Vec::new();
+    let mut data_offsets = Vec::new();
+    let mut current_offset = data_start;
+
+    for (name, path, _) in entries {
+        let full_path = base_dir.join(path);
+        let data = fs::read(&full_path)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+
+        data_offsets.push(current_offset as u32);
+        current_offset += data.len();
+        partition_data.push(data);
+    }
+
+    // Allocate output buffer
+    let total_size = current_offset;
+    let mut buf = vec![0u8; total_size];
+
+    // Write RKAF header
+    buf[0..4].copy_from_slice(b"RKAF");
+
+    // data_length field (total size minus the tag)
+    let data_length = (total_size - 4) as u32;
+    buf[0x04..0x08].copy_from_slice(&data_length.to_le_bytes());
+
+    // model string (64 bytes max, null-terminated)
+    let model_bytes = model.as_bytes();
+    let model_len = model_bytes.len().min(63);
+    buf[0x08..0x08 + model_len].copy_from_slice(&model_bytes[..model_len]);
+
+    // manufacturer string (64 bytes max, null-terminated)
+    let mfr_bytes = manufacturer.as_bytes();
+    let mfr_len = mfr_bytes.len().min(63);
+    buf[0x48..0x48 + mfr_len].copy_from_slice(&mfr_bytes[..mfr_len]);
+
+    // entry count
+    buf[0x88..0x8C].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+
+    // Write entry descriptors
+    for (i, ((name, path, flash_offset), data_offset)) in
+        entries.iter().zip(data_offsets.iter()).enumerate()
+    {
+        let base = RKAF_HEADER_SIZE + i * RKAF_ENTRY_SIZE;
+
+        // name (32 bytes)
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len().min(31);
+        buf[base..base + name_len].copy_from_slice(&name_bytes[..name_len]);
+
+        // path (64 bytes)
+        let path_str = path.to_string_lossy();
+        let path_bytes = path_str.as_bytes();
+        let path_len = path_bytes.len().min(63);
+        buf[base + 0x20..base + 0x20 + path_len].copy_from_slice(&path_bytes[..path_len]);
+
+        // data_offset (within RKAF)
+        buf[base + 0x60..base + 0x64].copy_from_slice(&data_offset.to_le_bytes());
+
+        // flash_offset (sector address on device)
+        buf[base + 0x64..base + 0x68].copy_from_slice(&flash_offset.to_le_bytes());
+
+        // padded_size and data_size (same for our purposes)
+        let size = partition_data[i].len() as u32;
+        buf[base + 0x68..base + 0x6C].copy_from_slice(&size.to_le_bytes());
+        buf[base + 0x6C..base + 0x70].copy_from_slice(&size.to_le_bytes());
+    }
+
+    // Write partition data
+    let mut offset = data_start;
+    for data in &partition_data {
+        buf[offset..offset + data.len()].copy_from_slice(data);
+        offset += data.len();
+    }
+
+    Ok(buf)
+}
+
+/// Build an RKFW container wrapping an RKAF image with a boot loader.
+pub fn build_rkfw(
+    rkaf_data: &[u8],
+    boot_data: &[u8],
+    chip_type: u32,
+    version: u32,
+) -> Result<Vec<u8>, String> {
+    // Validate inputs
+    if rkaf_data.len() < 4 || &rkaf_data[0..4] != b"RKAF" {
+        return Err("RKAF data does not have valid signature".to_string());
+    }
+
+    let boot_offset = RKFW_HEADER_SIZE;
+    let fw_offset = boot_offset + boot_data.len();
+    let total_size = fw_offset + rkaf_data.len();
+
+    let mut buf = vec![0u8; total_size];
+
+    // Write RKFW header
+    buf[0..4].copy_from_slice(b"RKFW");
+
+    // header_size (0x04: u16 LE)
+    buf[0x04..0x06].copy_from_slice(&(RKFW_HEADER_SIZE as u16).to_le_bytes());
+
+    // version (0x06: u32 LE)
+    buf[0x06..0x0A].copy_from_slice(&version.to_le_bytes());
+
+    // merge_ver (0x0A: u32 LE) - set to 1
+    buf[0x0A..0x0E].copy_from_slice(&1u32.to_le_bytes());
+
+    // date/time fields (0x0E..0x15) - current time
+    let now = jiff::Zoned::now();
+    buf[0x0E..0x10].copy_from_slice(&(now.year() as u16).to_le_bytes());
+    buf[0x10] = now.month() as u8;
+    buf[0x11] = now.day() as u8;
+    buf[0x12] = now.hour() as u8;
+    buf[0x13] = now.minute() as u8;
+    buf[0x14] = now.second() as u8;
+
+    // chip_type (0x15: u32 LE)
+    buf[0x15..0x19].copy_from_slice(&chip_type.to_le_bytes());
+
+    // boot_offset (0x19: u32 LE)
+    buf[0x19..0x1D].copy_from_slice(&(boot_offset as u32).to_le_bytes());
+
+    // boot_size (0x1D: u32 LE)
+    buf[0x1D..0x21].copy_from_slice(&(boot_data.len() as u32).to_le_bytes());
+
+    // fw_offset (0x21: u32 LE)
+    buf[0x21..0x25].copy_from_slice(&(fw_offset as u32).to_le_bytes());
+
+    // fw_size (0x25: u32 LE)
+    buf[0x25..0x29].copy_from_slice(&(rkaf_data.len() as u32).to_le_bytes());
+
+    // reserved (0x29..0x66) - already zeroed
+
+    // Write boot section
+    buf[boot_offset..boot_offset + boot_data.len()].copy_from_slice(boot_data);
+
+    // Write RKAF section
+    buf[fw_offset..].copy_from_slice(rkaf_data);
+
+    Ok(buf)
+}
+
+/// Build a complete firmware image from a package-file.
+/// Returns RKFW if boot loader is present, otherwise just RKAF.
+/// If partition_offsets is provided, uses those for flash offsets, otherwise uses defaults.
+pub fn build_firmware_from_package(
+    package_file: &Path,
+    base_dir: &Path,
+    model: &str,
+    manufacturer: &str,
+    chip_type: u32,
+    partition_offsets: Option<&std::collections::HashMap<String, u32>>,
+) -> Result<Vec<u8>, String> {
+    let entries = parse_package_file(package_file)?;
+
+    // Find special entries
+    let mut boot_entry: Option<&PackageEntry> = None;
+    let mut parameter_entry: Option<&PackageEntry> = None;
+    let mut partition_entries = Vec::new();
+
+    for entry in &entries {
+        match entry.name.as_str() {
+            "package-file" => continue, // Skip self-reference
+            "bootloader" => boot_entry = Some(entry),
+            "parameter" => parameter_entry = Some(entry),
+            _ => partition_entries.push(entry),
+        }
+    }
+
+    // Build partition list with flash offsets
+    let mut rkaf_entries = Vec::new();
+
+    // Default offsets if no device profile provided (RV1106 SPI-NAND layout)
+    let default_offsets: std::collections::HashMap<String, u32> = [
+        ("parameter".to_string(), 0x00000000),
+        ("env".to_string(), 0x00000000),
+        ("idblock".to_string(), 0x00000200),
+        ("uboot".to_string(), 0x00000400),
+        ("vnvm".to_string(), 0x00000800),
+        ("boot".to_string(), 0x00000C00),
+        ("oem".to_string(), 0x00002C00),
+        ("userdata".to_string(), 0x00011C00),
+        ("rootfs".to_string(), 0x00016C00),
+    ]
+    .iter()
+    .cloned()
+    .collect();
+
+    let offsets = partition_offsets.unwrap_or(&default_offsets);
+
+    for entry in &partition_entries {
+        // Find flash offset for this partition
+        let flash_offset = offsets
+            .get(&entry.name)
+            .copied()
+            .unwrap_or(0xFFFFFFFF); // 0xFFFFFFFF means "don't flash this"
+
+        rkaf_entries.push((
+            entry.name.clone(),
+            entry.path.clone(),
+            flash_offset,
+        ));
+    }
+
+    // Add parameter entry if present
+    if let Some(param) = parameter_entry {
+        let flash_offset = offsets
+            .get("parameter")
+            .or_else(|| offsets.get("env"))
+            .copied()
+            .unwrap_or(0x00000000);
+
+        rkaf_entries.insert(0, (
+            param.name.clone(),
+            param.path.clone(),
+            flash_offset,
+        ));
+    }
+
+    // Build RKAF
+    let rkaf_data = build_rkaf(model, manufacturer, &rkaf_entries, base_dir)?;
+
+    // If boot loader present, wrap in RKFW
+    if let Some(boot) = boot_entry {
+        let boot_path = base_dir.join(&boot.path);
+        let boot_data = fs::read(&boot_path)
+            .map_err(|e| format!("Failed to read boot loader: {e}"))?;
+
+        build_rkfw(&rkaf_data, &boot_data, chip_type, 1)
+    } else {
+        Ok(rkaf_data)
+    }
+}
+
+/// Write data to a file.
+pub fn write_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(data)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parse_package_file_basic() {
+        let tmp = TempDir::new().unwrap();
+        let pkg_path = tmp.path().join("package-file");
+        let mut f = fs::File::create(&pkg_path).unwrap();
+        writeln!(f, "bootloader\tdownload.bin").unwrap();
+        writeln!(f, "parameter\tenv.img").unwrap();
+        writeln!(f, "boot\tboot.img").unwrap();
+        drop(f);
+
+        let entries = parse_package_file(&pkg_path).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].name, "bootloader");
+        assert_eq!(entries[1].name, "parameter");
+        assert_eq!(entries[2].name, "boot");
+    }
+
+    #[test]
+    fn build_rkaf_single_entry() {
+        let tmp = TempDir::new().unwrap();
+        let img_path = tmp.path().join("test.img");
+        fs::write(&img_path, b"test data").unwrap();
+
+        let entries = vec![
+            ("boot".to_string(), PathBuf::from("test.img"), 0x1000u32),
+        ];
+
+        let rkaf = build_rkaf("TestModel", "TestMfr", &entries, tmp.path()).unwrap();
+
+        // Verify structure
+        assert_eq!(&rkaf[0..4], b"RKAF");
+
+        // Verify model at 0x08
+        assert_eq!(&rkaf[0x08..0x08 + 9], b"TestModel");
+
+        // Verify manufacturer at 0x48
+        assert_eq!(&rkaf[0x48..0x48 + 7], b"TestMfr");
+
+        // Verify entry count at 0x88
+        let entry_count = u32::from_le_bytes([rkaf[0x88], rkaf[0x89], rkaf[0x8A], rkaf[0x8B]]);
+        assert_eq!(entry_count, 1);
+
+        // Verify entry name at RKAF_HEADER_SIZE
+        assert_eq!(&rkaf[RKAF_HEADER_SIZE..RKAF_HEADER_SIZE + 4], b"boot");
+
+        // Verify flash_offset at RKAF_HEADER_SIZE + 0x64
+        let flash_off = u32::from_le_bytes([
+            rkaf[RKAF_HEADER_SIZE + 0x64],
+            rkaf[RKAF_HEADER_SIZE + 0x65],
+            rkaf[RKAF_HEADER_SIZE + 0x66],
+            rkaf[RKAF_HEADER_SIZE + 0x67],
+        ]);
+        assert_eq!(flash_off, 0x1000);
+
+        // Verify data is present
+        let data_offset = RKAF_HEADER_SIZE + RKAF_ENTRY_SIZE;
+        assert_eq!(&rkaf[data_offset..data_offset + 9], b"test data");
+    }
+
+    #[test]
+    fn build_rkfw_wrapping() {
+        let rkaf = {
+            let tmp = TempDir::new().unwrap();
+            let img = tmp.path().join("test.img");
+            fs::write(&img, b"data").unwrap();
+            build_rkaf("M", "F", &[("p".into(), "test.img".into(), 0)], tmp.path()).unwrap()
+        };
+
+        let boot_data = b"FAKE_BOOT_LOADER";
+        let rkfw = build_rkfw(&rkaf, boot_data, 0x36, 1).unwrap();
+
+        // Verify RKFW header
+        assert_eq!(&rkfw[0..4], b"RKFW");
+
+        // Verify chip_type at 0x15
+        let chip = u32::from_le_bytes([rkfw[0x15], rkfw[0x16], rkfw[0x17], rkfw[0x18]]);
+        assert_eq!(chip, 0x36);
+
+        // Verify boot section starts at RKFW_HEADER_SIZE
+        assert_eq!(&rkfw[RKFW_HEADER_SIZE..RKFW_HEADER_SIZE + boot_data.len()], boot_data);
+
+        // Verify RKAF section follows boot
+        let fw_offset = RKFW_HEADER_SIZE + boot_data.len();
+        assert_eq!(&rkfw[fw_offset..fw_offset + 4], b"RKAF");
+    }
+}

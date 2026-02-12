@@ -154,6 +154,9 @@ impl DeviceCtx {
                 .handle
                 .write_bulk(self.epout, &data[offset..offset + chunk], TIMEOUT);
             let sent = match result {
+                Ok(0) => {
+                    return Err(format!("Bulk send stalled at offset {offset}"));
+                }
                 Ok(n) => n,
                 Err(rusb::Error::Timeout) => {
                     // Retry once
@@ -168,7 +171,7 @@ impl DeviceCtx {
         Ok(())
     }
 
-    /// Bulk receive. Stops on short packets (< 512 bytes = end of USB transfer phase).
+    /// Bulk receive. Stops on short/zero-length packets (end of USB transfer phase).
     /// Returns actual bytes received (may be less than `total`).
     fn bulk_recv(&self, total: usize) -> Result<Vec<u8>, String> {
         let mut buf = vec![0u8; total];
@@ -192,8 +195,8 @@ impl DeviceCtx {
                 Err(e) => return Err(format!("Bulk recv failed at offset {offset}: {e}")),
             };
             offset += n;
-            // Short packet (< USB HS max packet size) signals end of transfer phase
-            if n > 0 && n < 512 {
+            // Short or zero-length packet signals end of transfer phase
+            if n < 512 {
                 break;
             }
         }
@@ -335,6 +338,29 @@ impl DeviceCtx {
             }
             addr += n as u32;
             remaining -= n as u32;
+        }
+        Ok(())
+    }
+
+    /// Read from vendor storage. Opcode 0x27.
+    /// index = item ID (e.g. 1 for SN_ID), vs_type = 0 for vendor partition.
+    pub fn vs_read(&self, index: u16, vs_type: u16) -> Result<Vec<u8>, String> {
+        let tag = gen_tag();
+        let address = ((index as u32) << 16) | (vs_type as u32);
+        let len: u16 = 1024;
+        let cbw = build_cbw(tag, len as u32, FLAG_IN, 10, 0x27, 0x00, address, len);
+        self.execute_read(&cbw, tag, len as usize)
+    }
+
+    /// Write to vendor storage. Opcode 0x26.
+    pub fn vs_write(&self, index: u16, vs_type: u16, data: &[u8]) -> Result<(), String> {
+        let tag = gen_tag();
+        let address = ((index as u32) << 16) | (vs_type as u32);
+        let len = data.len() as u16;
+        let cbw = build_cbw(tag, len as u32, FLAG_OUT, 10, 0x26, 0x00, address, len);
+        let status = self.execute_write(&cbw, tag, data)?;
+        if status != 0 {
+            return Err(format!("VS write failed with status {status}"));
         }
         Ok(())
     }
@@ -680,8 +706,8 @@ pub fn open_device(
             None => continue,
         };
 
-        if let Some(path) = match_path {
-            if usb_path(&device) != path {
+        if let Some(match_path) = match_path {
+            if usb_path(&device) != match_path {
                 continue;
             }
         }

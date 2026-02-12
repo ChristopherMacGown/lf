@@ -64,10 +64,26 @@ enum DeviceAction {
     List,
     /// Open interactive ADB shell
     Shell {
-        /// Filter by serial prefix (loader mode only)
+        /// Filter by serial prefix
         #[arg(long)]
         serial: Option<String>,
     },
+    /// Read or write device serial number (vendor storage)
+    Serial {
+        /// Filter by serial prefix
+        #[arg(long)]
+        serial: Option<String>,
+        #[command(subcommand)]
+        action: SerialAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SerialAction {
+    /// Read serial from vendor storage
+    Read,
+    /// Write serial to vendor storage
+    Write { value: String },
 }
 
 #[derive(Subcommand)]
@@ -305,6 +321,150 @@ fn cmd_erase(sector: u32, count: u32, path: Option<&str>, serial: Option<&str>) 
     println!("Erase complete");
 }
 
+const SN_ID: u16 = 1;
+
+fn cmd_serial_read(path: Option<&str>, serial: Option<&str>) {
+    // Try loader mode first (single enumeration), fall back to ADB
+    match usb_protocol::open_device(path, serial) {
+        Ok(dev) if !dev.maskrom => {
+            match dev.vs_read(SN_ID, 0) {
+                Ok(data) => {
+                    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+                    let sn = String::from_utf8_lossy(&data[..end]);
+                    println!("{sn}");
+                }
+                Err(e) => {
+                    eprintln!("VS read failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Ok(_) => {
+            eprintln!("Device in maskrom mode, cannot read serial (need loader or running)");
+            std::process::exit(1);
+        }
+        Err(_) => {
+            // No loader device — try ADB (running mode)
+            let conn = match adb::AdbConn::open(path, serial) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            };
+            adb_vendor_read(&conn, SN_ID);
+        }
+    }
+}
+
+fn cmd_serial_write(value: &str, path: Option<&str>, serial: Option<&str>) {
+    match usb_protocol::open_device(path, serial) {
+        Ok(dev) if !dev.maskrom => {
+            if let Err(e) = dev.vs_write(SN_ID, 0, value.as_bytes()) {
+                eprintln!("VS write failed: {e}");
+                std::process::exit(1);
+            }
+            println!("Serial written: {value}");
+        }
+        Ok(_) => {
+            eprintln!("Device in maskrom mode, cannot write serial (need loader or running)");
+            std::process::exit(1);
+        }
+        Err(_) => {
+            let conn = match adb::AdbConn::open(path, serial) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            };
+            adb_vendor_write(&conn, SN_ID, value);
+        }
+    }
+}
+
+/// Embedded lf-vendor ARM binary for ADB deployment.
+#[cfg(feature = "adb-vendor")]
+const LF_VENDOR_BIN: &[u8] =
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/armv7-unknown-linux-musleabihf/release/lf-vendor"));
+
+const LF_VENDOR_REMOTE: &str = "/tmp/lf-vendor";
+
+fn adb_ensure_helper(conn: &adb::AdbConn) {
+    #[cfg(feature = "adb-vendor")]
+    {
+        if let Err(e) = conn.push_file(LF_VENDOR_BIN, LF_VENDOR_REMOTE) {
+            eprintln!("Failed to push lf-vendor helper: {e}");
+            std::process::exit(1);
+        }
+    }
+    #[cfg(not(feature = "adb-vendor"))]
+    {
+        let _ = conn;
+        eprintln!("ADB vendor storage requires the 'adb-vendor' feature.");
+        eprintln!("Build with: cargo build --features adb-vendor");
+        std::process::exit(1);
+    }
+}
+
+fn adb_vendor_read(conn: &adb::AdbConn, id: u16) {
+    adb_ensure_helper(conn);
+    let output = match conn.run_command(&format!("{LF_VENDOR_REMOTE} read {id}")) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("ADB command failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let out = String::from_utf8_lossy(&output).trim().to_string();
+    // Helper prints hex on success, error messages on failure
+    if out.is_empty() || out.contains("Failed") || out.contains("error") || out.contains("Usage") {
+        eprintln!("{out}");
+        std::process::exit(1);
+    }
+    let hex = &out;
+    // Decode hex to bytes, print as UTF-8
+    match hex_decode(&hex) {
+        Some(data) => {
+            let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+            let sn = String::from_utf8_lossy(&data[..end]);
+            println!("{sn}");
+        }
+        None => {
+            eprintln!("Invalid hex output from helper: {hex}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn adb_vendor_write(conn: &adb::AdbConn, id: u16, value: &str) {
+    adb_ensure_helper(conn);
+    let hex: String = value.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let output = match conn.run_command(&format!("{LF_VENDOR_REMOTE} write {id} {hex}")) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("ADB command failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let out = String::from_utf8_lossy(&output).trim().to_string();
+    if !out.contains("OK") {
+        eprintln!("{out}");
+        std::process::exit(1);
+    }
+    println!("Serial written: {value}");
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
 fn cmd_reset(path: Option<&str>, serial: Option<&str>) {
     let dev = open_or_die(path, serial);
     print_device(&dev);
@@ -325,6 +485,12 @@ fn main() {
             DeviceAction::Shell { serial } => {
                 cmd_device_shell(device, serial.as_deref())
             }
+            DeviceAction::Serial { serial, action } => match action {
+                SerialAction::Read => cmd_serial_read(device, serial.as_deref()),
+                SerialAction::Write { value } => {
+                    cmd_serial_write(&value, device, serial.as_deref())
+                }
+            },
         },
         Command::Firmware { action } => match action {
             FirmwareAction::Info { file } => cmd_firmware_info(&file),

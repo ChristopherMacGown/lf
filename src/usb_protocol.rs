@@ -402,10 +402,9 @@ impl DeviceCtx {
             ));
         }
 
-        // ucRc4Flag != 0 means data is NOT RC4 encrypted in the file.
-        // Maskrom ROM accepts plain data directly (no encryption needed).
-        let need_rc4 = false;
-        let _rc4_flag = boot_data[44];
+        // ucRc4Flag != 0 means data in the file is plaintext and needs
+        // RC4 encryption before sending to maskrom ROM.
+        let need_rc4 = boot_data[44] != 0;
 
         let entry_471_count = boot_data[25] as usize;
         let entry_471_offset =

@@ -68,7 +68,32 @@ fn write_partition(
         print_progress(&entry.name, written, sector_count);
     }
     println!();
-    println!("  Done: {} ({} sectors written)", entry.name, sector_count);
+
+    // Verify: read back and compare
+    eprint!("  Verifying {}...", entry.name);
+    let _ = io::stderr().flush();
+    let readback = dev.read_lba(entry.flash_offset, sector_count)?;
+    if readback.len() < buf.len() {
+        return Err(format!(
+            "Verification failed for {}: read back {} bytes, expected {}",
+            entry.name,
+            readback.len(),
+            buf.len()
+        ));
+    }
+    if readback[..buf.len()] != buf[..] {
+        for (i, (a, b)) in readback.iter().zip(buf.iter()).enumerate() {
+            if a != b {
+                return Err(format!(
+                    "Verification failed for {}: mismatch at byte {} (read 0x{:02x}, expected 0x{:02x})",
+                    entry.name, i, a, b
+                ));
+            }
+        }
+    }
+    eprintln!(" OK");
+
+    println!("  Done: {} ({} sectors written, verified)", entry.name, sector_count);
     Ok(())
 }
 

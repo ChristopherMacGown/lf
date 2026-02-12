@@ -12,6 +12,7 @@ fn usage(prog: &str) -> ! {
     eprintln!();
     eprintln!("Commands:");
     eprintln!("  device list              List connected Rockchip devices");
+    eprintln!("  firmware info <file>     Show firmware image contents");
     eprintln!("  flash <firmware_file>    Flash firmware to device");
     std::process::exit(1);
 }
@@ -33,20 +34,60 @@ fn cmd_device_list() {
     println!("Endpoint IN: 0x{:02x}, OUT: 0x{:02x}", dev.epin, dev.epout);
 }
 
+fn print_firmware_info(fw: &firmware::Firmware) {
+    if let Some(ref hdr) = fw.rkfw_header {
+        println!("Format: RKFW, chip=0x{:02x}", hdr.chip_type);
+        println!(
+            "Boot section: offset=0x{:08x}, size={} bytes",
+            hdr.boot_offset, hdr.boot_size
+        );
+        println!(
+            "Embedded RKAF: offset=0x{:08x}, size={} bytes",
+            hdr.fw_offset, hdr.fw_size
+        );
+    } else {
+        println!("Format: RKAF");
+    }
+    println!("  Model: {}", fw.model);
+    println!("  Manufacturer: {}", fw.manufacturer);
+    println!("  Entries: {}", fw.entries.len());
+    for (i, e) in fw.entries.iter().enumerate() {
+        println!(
+            "    [{i}] name={:16} flash_offset=0x{:08x}  data_size={}",
+            format!("{:?}", e.name),
+            e.flash_offset,
+            e.data_size
+        );
+    }
+}
+
+fn load_firmware(path: &str) -> firmware::Firmware {
+    match firmware::parse_firmware(Path::new(path)) {
+        Ok(fw) => fw,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_firmware_info(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: lf firmware info <file>");
+        std::process::exit(1);
+    }
+    let fw = load_firmware(&args[0]);
+    print_firmware_info(&fw);
+}
+
 fn cmd_flash(args: &[String]) {
     if args.is_empty() {
         eprintln!("Usage: lf flash <firmware_file>");
         std::process::exit(1);
     }
 
-    let firmware_path = &args[0];
-
-    if !Path::new(firmware_path).exists() {
-        eprintln!("File not found: {}", firmware_path);
-        std::process::exit(1);
-    }
-
-    println!("Firmware file: {}", firmware_path);
+    let fw = load_firmware(&args[0]);
+    print_firmware_info(&fw);
 
     let dev = match usb_protocol::open_device() {
         Ok(d) => d,
@@ -77,6 +118,12 @@ fn main() {
                 usage(&args[0]);
             }
             cmd_device_list();
+        }
+        "firmware" => {
+            if args.get(2).map(|s| s.as_str()) != Some("info") {
+                usage(&args[0]);
+            }
+            cmd_firmware_info(&args[3..]);
         }
         "flash" => cmd_flash(&args[2..]),
         _ => usage(&args[0]),

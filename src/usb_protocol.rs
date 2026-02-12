@@ -130,6 +130,21 @@ fn parse_csw(buf: &[u8; 13], expected_tag: u32) -> Result<u8, String> {
 }
 
 impl DeviceCtx {
+    /// Claim USB interface 0 for bulk transfers. Must be called before
+    /// any bulk I/O (read_lba, write_lba, etc). Not needed for maskrom
+    /// control transfers.
+    pub fn claim_interface(&mut self) -> Result<(), String> {
+        if self.handle.kernel_driver_active(0).unwrap_or(false) {
+            self.handle
+                .detach_kernel_driver(0)
+                .map_err(|e| format!("Failed to detach kernel driver: {e}"))?;
+        }
+        self.handle
+            .claim_interface(0)
+            .map_err(|e| format!("Failed to claim interface 0: {e}"))?;
+        Ok(())
+    }
+
     /// Bulk send with 128 KB chunking. Retries once on timeout.
     fn bulk_send(&self, data: &[u8]) -> Result<(), String> {
         let mut offset = 0;
@@ -389,7 +404,6 @@ impl DeviceCtx {
     /// Upload boot loader via USB control transfers (maskrom mode).
     /// Parses the LDR/BOOT header to extract separate 471 and 472 code
     /// entries, then uploads each via vendor request control transfers.
-    /// If ucRc4Flag is set (data is plain), RC4-encrypts before sending.
     pub fn maskrom_upload(&self, boot_data: &[u8]) -> Result<(), String> {
         if boot_data.len() < 102 {
             return Err("Boot data too small for LDR header".to_string());
@@ -402,10 +416,6 @@ impl DeviceCtx {
             ));
         }
 
-        // ucRc4Flag != 0 means data in the file is plaintext and needs
-        // RC4 encryption before sending to maskrom ROM.
-        let need_rc4 = boot_data[44] != 0;
-
         let entry_471_count = boot_data[25] as usize;
         let entry_471_offset =
             u32::from_le_bytes(boot_data[26..30].try_into().unwrap()) as usize;
@@ -417,21 +427,20 @@ impl DeviceCtx {
         let entry_472_size = boot_data[36] as usize;
 
         eprintln!(
-            "  LDR header: 471 entries={entry_471_count}, 472 entries={entry_472_count}, rc4={}",
-            if need_rc4 { "encrypt" } else { "pre-encrypted" }
+            "  LDR header: 471 entries={entry_471_count}, 472 entries={entry_472_count}"
         );
 
         // Upload 471 entries
         for i in 0..entry_471_count {
             self.upload_boot_entry(
-                boot_data, 0x0471, entry_471_offset, entry_471_size, i, need_rc4,
+                boot_data, 0x0471, entry_471_offset, entry_471_size, i,
             )?;
         }
 
         // Upload 472 entries
         for i in 0..entry_472_count {
             self.upload_boot_entry(
-                boot_data, 0x0472, entry_472_offset, entry_472_size, i, need_rc4,
+                boot_data, 0x0472, entry_472_offset, entry_472_size, i,
             )?;
         }
 
@@ -446,10 +455,7 @@ impl DeviceCtx {
         table_offset: usize,
         entry_size: usize,
         index: usize,
-        need_rc4: bool,
     ) -> Result<(), String> {
-        use crate::rc4::Rc4;
-
         let entry_off = table_offset + index * entry_size;
         if entry_off + 57 > boot_data.len() {
             return Err(format!(
@@ -475,19 +481,16 @@ impl DeviceCtx {
             ));
         }
 
-        let entry_data = if need_rc4 {
-            let key = [124, 78, 3, 4, 85, 5, 9, 7, 45, 44, 123, 56, 23, 13, 23, 17];
-            let mut buf = boot_data[data_offset..data_offset + data_size].to_vec();
-            Rc4::new(&key).crypt(&mut buf);
-            buf
-        } else {
-            boot_data[data_offset..data_offset + data_size].to_vec()
-        };
+        // Boot data is sent as-is via control transfer. The maskrom ROM
+        // handles any required decryption internally. RC4 encryption is
+        // only used when writing boot images to persistent flash storage,
+        // not during USB upload.
+        let entry_data = &boot_data[data_offset..data_offset + data_size];
 
         eprintln!(
             "  Uploading 0x{code:04x} entry {index}: offset=0x{data_offset:x}, size={data_size}"
         );
-        self.send_vendor_request(code, &entry_data)?;
+        self.send_vendor_request(code, entry_data)?;
         eprintln!();
 
         if data_delay > 0 {
@@ -652,16 +655,6 @@ pub fn open_device(serial_filter: Option<&str>) -> Result<DeviceCtx, String> {
         let epin = epin.ok_or("No bulk IN endpoint found")?;
         let epout = epout.ok_or("No bulk OUT endpoint found")?;
 
-        // Claim interface 0 for bulk transfers
-        if handle.kernel_driver_active(0).unwrap_or(false) {
-            handle
-                .detach_kernel_driver(0)
-                .map_err(|e| format!("Failed to detach kernel driver: {e}"))?;
-        }
-        handle
-            .claim_interface(0)
-            .map_err(|e| format!("Failed to claim interface 0: {e}"))?;
-
         // Detect maskrom vs loader mode.
         // bcdUSB bit 0 is unreliable on some chips (e.g. RV1106 always reports 0x0200).
         // In loader mode, the device has a manufacturer string descriptor.
@@ -683,14 +676,23 @@ pub fn open_device(serial_filter: Option<&str>) -> Result<DeviceCtx, String> {
             !bcd_loader && !has_strings
         };
 
-        return Ok(DeviceCtx {
+        let mut ctx = DeviceCtx {
             handle,
             epin,
             epout,
             maskrom,
             pid: desc.product_id(),
             chip_name: chip_name.to_string(),
-        });
+        };
+
+        // Only claim interface for loader mode (bulk transfers).
+        // Maskrom devices only need control transfers (endpoint 0)
+        // and claiming the interface can interfere on macOS.
+        if !maskrom {
+            ctx.claim_interface()?;
+        }
+
+        return Ok(ctx);
     }
 
     Err("No Rockchip device found. Is the device connected and in maskrom/loader mode?".to_string())

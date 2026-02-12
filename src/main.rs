@@ -2,10 +2,12 @@ mod adb;
 mod build;
 mod crc16;
 mod devices;
+mod env;
 mod firmware;
 mod flash;
 mod loader;
 mod rc4;
+mod rootfs;
 mod usb_protocol;
 
 use std::path::Path;
@@ -134,6 +136,27 @@ enum BuildAction {
         rkbin_base: String,
         /// Output file path
         #[arg(short, long, default_value = "download.bin")]
+        output: String,
+    },
+    /// Build env.img (U-Boot environment) for device
+    Env {
+        /// Device profile name
+        device: String,
+        /// Output file path
+        #[arg(short, long, default_value = "env.img")]
+        output: String,
+        /// Additional environment variables (KEY=VALUE)
+        #[arg(long = "var")]
+        extra_vars: Vec<String>,
+    },
+    /// Build rootfs.img from directory or tarball
+    Rootfs {
+        /// Source directory or .tar.gz file
+        source: String,
+        /// Device profile name (for partition size)
+        device: String,
+        /// Output file path
+        #[arg(short, long, default_value = "rootfs.img")]
         output: String,
     },
     /// List available device profiles
@@ -378,6 +401,86 @@ fn cmd_build_loader(rkboot_ini: &str, rkbin_base: &str, output: &str) {
     }
 
     println!("Download loader written to {} ({} bytes)", output, download_data.len());
+}
+
+fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String]) {
+    let output_path = Path::new(output);
+
+    let device = match devices::get_device(device_name) {
+        Some(d) => d,
+        None => {
+            eprintln!("Unknown device: {device_name}");
+            eprintln!("Available devices:");
+            for d in devices::list_devices() {
+                eprintln!("  {d}");
+            }
+            std::process::exit(1);
+        }
+    };
+
+    // Parse extra variables
+    let mut extra_vars = Vec::new();
+    for var_str in extra_vars_str {
+        let parts: Vec<&str> = var_str.splitn(2, '=').collect();
+        if parts.len() != 2 {
+            eprintln!("Invalid variable format: {var_str} (expected KEY=VALUE)");
+            std::process::exit(1);
+        }
+        extra_vars.push((parts[0].to_string(), parts[1].to_string()));
+    }
+
+    println!("Building env.img for {}", device.name);
+    println!("  Boot medium: {:?}", device.boot_medium);
+
+    let env_txt = env::generate_env_txt(device, &extra_vars);
+
+    // Determine size based on boot medium
+    let size = match device.boot_medium {
+        devices::BootMedium::SpiNand => 256 * 1024, // 256 KB
+        devices::BootMedium::SdCard => 32 * 1024,   // 32 KB
+    };
+
+    println!("  Size: {} KB", size / 1024);
+
+    if let Err(e) = env::build_env_img(&env_txt, output_path, size) {
+        eprintln!("Failed to build env.img: {e}");
+        std::process::exit(1);
+    }
+
+    println!("Environment image written to {}", output);
+}
+
+fn cmd_build_rootfs(source: &str, device_name: &str, output: &str) {
+    let source_path = Path::new(source);
+    let output_path = Path::new(output);
+
+    let device = match devices::get_device(device_name) {
+        Some(d) => d,
+        None => {
+            eprintln!("Unknown device: {device_name}");
+            eprintln!("Available devices:");
+            for d in devices::list_devices() {
+                eprintln!("  {d}");
+            }
+            std::process::exit(1);
+        }
+    };
+
+    if device.boot_medium != devices::BootMedium::SpiNand {
+        eprintln!("Rootfs UBI images are only for SPI-NAND devices.");
+        eprintln!("For SD Card devices, create ext4 images with mkfs.ext4 instead.");
+        std::process::exit(1);
+    }
+
+    println!("Building rootfs.img for {} ({:?})", device.name, device.soc);
+    println!("  Source: {}", source);
+
+    if let Err(e) = rootfs::build_rootfs_img(source_path, output_path, device) {
+        eprintln!("Failed to build rootfs.img: {e}");
+        std::process::exit(1);
+    }
+
+    println!("Rootfs image written to {}", output);
 }
 
 fn open_or_die(path: Option<&str>, serial: Option<&str>) -> usb_protocol::DeviceCtx {
@@ -693,6 +796,16 @@ fn main() {
                 rkbin_base,
                 output,
             } => cmd_build_loader(&rkboot_ini, &rkbin_base, &output),
+            BuildAction::Env {
+                device,
+                output,
+                extra_vars,
+            } => cmd_build_env(&device, &output, &extra_vars),
+            BuildAction::Rootfs {
+                source,
+                device,
+                output,
+            } => cmd_build_rootfs(&source, &device, &output),
             BuildAction::ListDevices => cmd_build_list_devices(),
         },
         Command::Flash { file } => cmd_flash(&file, device),

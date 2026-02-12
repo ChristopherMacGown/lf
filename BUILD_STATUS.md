@@ -46,20 +46,24 @@
   - Calculates and appends custom CRC32
   - CLI: `lf build loader <rkboot.ini> --rkbin-base <path>`
 
-## 🚧 TODO (Next Steps)
-
 ### Phase 3: Image Generation Tools
-These can shell out to system tools initially, or be implemented in Rust:
+**Status: ✅ Complete**
 
-- [ ] **UBI/UBIFS image creation** (Section 5)
-  - Shell out to `mkfs.ubifs` + `ubinize` for now
-  - Input: rootfs tarball → Output: rootfs.img (UBI container)
-  - Device-specific LEB counts (RV1106: 1730, RV1103: 698)
-
-- [ ] **U-Boot environment image** (Section 7)
-  - Shell out to `mkenvimage` for now
-  - Input: env.txt with mtdparts/sys_bootargs → Output: env.img
+- [x] **U-Boot environment image** (`env.rs`)
+  - Auto-generates env.txt from device profile
+  - Includes mtdparts/blkdevparts, sys_bootargs, CMA size
+  - Shells out to `mkenvimage`
   - Size: 256 KB (SPI-NAND) or 32 KB (SD Card)
+  - CLI: `lf build env <device> --output env.img --var KEY=VALUE`
+
+- [x] **UBI/UBIFS image creation** (`rootfs.rs`)
+  - Shells out to `mkfs.ubifs` + `ubinize`
+  - Input: rootfs tarball or directory
+  - Device-specific LEB counts (RV1106: 1730, RV1103: 698)
+  - Proper NAND parameters (page 2048, erase 131072, LEB 126976)
+  - CLI: `lf build rootfs <source> --device <profile> --output rootfs.img`
+
+## 🚧 TODO (Next Steps)
 
 ### Phase 4: Complete Build Pipeline
 - [ ] **End-to-end builder** - From source artifacts to update.img
@@ -102,15 +106,23 @@ These can shell out to system tools initially, or be implemented in Rust:
 # List available devices
 lf build list-devices
 
-# Build download.bin (boot loader) from RKBOOT .ini
+# Build boot loader (download.bin)
 lf build loader RKBOOT/RV1106MINIALL.ini \
   --rkbin-base ~/rkbin \
-  --output download.bin
+  --output images/download.bin
 
-# Build firmware for RV1106 Pro Max
-lf build pack package-file \
+# Build U-Boot environment (auto-generated from device profile)
+lf build env pico-pro-max --output images/env.img
+
+# Build root filesystem (from tarball or directory)
+lf build rootfs rootfs-alpine.tar.gz \
   --device pico-pro-max \
-  --base-dir ./images \
+  --output images/rootfs.img
+
+# Build final firmware (requires package-file + all images)
+lf build pack images/package-file \
+  --device pico-pro-max \
+  --base-dir images \
   --output update.img
 
 # Verify result
@@ -119,6 +131,8 @@ lf firmware info update.img
 # Flash to device (auto-handles maskrom if needed)
 lf flash update.img
 ```
+
+See **BUILD_GUIDE.md** for complete workflow and examples.
 
 ## Dependencies
 
@@ -142,8 +156,15 @@ lf flash update.img
 All tests pass:
 ```
 cargo test
-# test result: ok. 48 passed; 0 failed; 0 ignored
+# test result: ok. 55 passed; 0 failed; 0 ignored
 ```
+
+Test coverage:
+- RKAF/RKFW building and parsing (Phase 1)
+- LDR/download.bin building and parsing (Phase 2)
+- Device profile loading and partition mapping
+- env.txt generation from device profiles (Phase 3)
+- NAND parameter calculations (Phase 3)
 
 Test firmware build:
 ```

@@ -1,0 +1,194 @@
+// U-Boot environment image building
+
+use crate::devices::DeviceProfile;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::Command;
+
+/// Generate env.txt content from device profile
+pub fn generate_env_txt(
+    profile: &DeviceProfile,
+    extra_vars: &[(String, String)],
+) -> String {
+    let mut lines = Vec::new();
+
+    // Boot delay
+    lines.push("bootdelay=0".to_string());
+    lines.push("baudrate=1500000".to_string());
+
+    // Partition table
+    match profile.boot_medium {
+        crate::devices::BootMedium::SpiNand => {
+            // Build mtdparts string
+            let mut parts = Vec::new();
+            for p in profile.partitions {
+                let size = if let Some(next) = profile.partitions.iter()
+                    .find(|n| n.sector_offset > p.sector_offset && n.sector_offset > 0)
+                {
+                    // Calculate size from next partition
+                    (next.sector_offset - p.sector_offset) * 512
+                } else {
+                    // Last partition - use remaining space
+                    match profile.soc {
+                        crate::devices::SocType::RV1103 => {
+                            // 128 MB - current offset
+                            (128 * 1024 * 1024) - (p.sector_offset * 512)
+                        }
+                        crate::devices::SocType::RV1106 => {
+                            // 256 MB - current offset
+                            (256 * 1024 * 1024) - (p.sector_offset * 512)
+                        }
+                    }
+                };
+
+                let size_kb = size / 1024;
+                if p.sector_offset > 0 {
+                    parts.push(format!("{}K@{}K({})", size_kb, (p.sector_offset * 512) / 1024, p.name));
+                } else {
+                    parts.push(format!("{}K({})", size_kb, p.name));
+                }
+            }
+            lines.push(format!("mtdparts=spi-nand0:{}", parts.join(",")));
+        }
+        crate::devices::BootMedium::SdCard => {
+            // Build blkdevparts string - use sizes from spec
+            // SD card layout from FIRMWARE_BUILD_SPEC Section 2.3
+            let sd_parts = [
+                ("env", 32),          // 32 KB
+                ("idblock", 512),     // 512 KB @ 32K
+                ("uboot", 512),       // 512 KB
+                ("boot", 32768),      // 32 MB
+                ("oem", 524288),      // 512 MB
+                ("userdata", 262144), // 256 MB
+                ("rootfs", 6291456),  // 6 GB
+            ];
+
+            let mut parts = Vec::new();
+            let mut offset_kb = 0u32;
+            for (name, size_kb) in sd_parts {
+                if offset_kb > 0 {
+                    parts.push(format!("{}K@{}K({})", size_kb, offset_kb, name));
+                } else {
+                    parts.push(format!("{}K({})", size_kb, name));
+                }
+                offset_kb += size_kb;
+            }
+            lines.push(format!("blkdevparts=mmcblk1:{}", parts.join(",")));
+        }
+    }
+
+    // System boot arguments
+    let mut bootargs = Vec::new();
+    bootargs.push("console=ttyFIQ0,1500000".to_string());
+
+    match profile.boot_medium {
+        crate::devices::BootMedium::SpiNand => {
+            bootargs.push("root=ubi0:rootfs".to_string());
+            bootargs.push("rootfstype=ubifs".to_string());
+            bootargs.push("ubi.mtd=7".to_string());
+        }
+        crate::devices::BootMedium::SdCard => {
+            bootargs.push("root=/dev/mmcblk1p7".to_string());
+            bootargs.push("rootfstype=ext4".to_string());
+            bootargs.push("rootwait".to_string());
+        }
+    }
+
+    bootargs.push(format!("rk_dma_heap_cma={}M", profile.cma_mb));
+
+    lines.push(format!("sys_bootargs={}", bootargs.join(" ")));
+
+    // Add extra variables
+    for (key, value) in extra_vars {
+        lines.push(format!("{}={}", key, value));
+    }
+
+    lines.join("\n") + "\n"
+}
+
+/// Build env.img using mkenvimage
+pub fn build_env_img(
+    env_txt_content: &str,
+    output_path: &Path,
+    size_bytes: usize,
+) -> Result<(), String> {
+    // Write env.txt to temp file
+    let temp_dir = std::env::temp_dir();
+    let env_txt_path = temp_dir.join("lf_env.txt");
+    fs::write(&env_txt_path, env_txt_content)
+        .map_err(|e| format!("Failed to write env.txt: {e}"))?;
+
+    // Call mkenvimage
+    let output = Command::new("mkenvimage")
+        .arg("-s")
+        .arg(format!("{}", size_bytes))
+        .arg("-o")
+        .arg(output_path)
+        .arg(&env_txt_path)
+        .output()
+        .map_err(|e| format!("Failed to execute mkenvimage: {e}\nMake sure u-boot-tools is installed"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("mkenvimage failed: {stderr}"));
+    }
+
+    // Clean up temp file
+    let _ = fs::remove_file(env_txt_path);
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices;
+
+    #[test]
+    fn generate_env_rv1106_nand() {
+        let dev = devices::get_device("pico-pro-max").unwrap();
+        let env = generate_env_txt(dev, &[]);
+
+        assert!(env.contains("bootdelay=0"));
+        assert!(env.contains("mtdparts=spi-nand0:"));
+        assert!(env.contains("root=ubi0:rootfs"));
+        assert!(env.contains("rootfstype=ubifs"));
+        assert!(env.contains("ubi.mtd=7"));
+        assert!(env.contains("rk_dma_heap_cma=66M"));
+    }
+
+    #[test]
+    fn generate_env_rv1103_nand() {
+        let dev = devices::get_device("pico-mini").unwrap();
+        let env = generate_env_txt(dev, &[]);
+
+        assert!(env.contains("mtdparts=spi-nand0:"));
+        assert!(env.contains("rk_dma_heap_cma=24M"));
+    }
+
+    #[test]
+    fn generate_env_sdcard() {
+        let dev = devices::get_device("pico-pi").unwrap();
+        let env = generate_env_txt(dev, &[]);
+
+        assert!(env.contains("blkdevparts=mmcblk1:"));
+        assert!(env.contains("root=/dev/mmcblk1p7"));
+        assert!(env.contains("rootfstype=ext4"));
+        assert!(env.contains("rootwait"));
+        assert!(env.contains("rk_dma_heap_cma=1M"));
+    }
+
+    #[test]
+    fn generate_env_extra_vars() {
+        let dev = devices::get_device("pico-pro-max").unwrap();
+        let extra = vec![
+            ("custom_var".to_string(), "value123".to_string()),
+            ("another".to_string(), "test".to_string()),
+        ];
+        let env = generate_env_txt(dev, &extra);
+
+        assert!(env.contains("custom_var=value123"));
+        assert!(env.contains("another=test"));
+    }
+}

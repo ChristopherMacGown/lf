@@ -9,7 +9,10 @@ Complete guide for building flashable firmware images for Luckfox Pico devices.
 **macOS:**
 ```bash
 brew install u-boot-tools  # mkenvimage
-brew install mtd-utils     # mkfs.ubifs, ubinize (for SPI-NAND builds)
+
+# Note: mtd-utils is NOT available on macOS (Linux-specific)
+# For SPI-NAND builds, use Docker (see below)
+# For SD Card builds, use: brew install e2fsprogs
 ```
 
 **Ubuntu/Debian:**
@@ -21,6 +24,24 @@ sudo apt-get install u-boot-tools mtd-utils
 ```bash
 sudo pacman -S uboot-tools mtd-utils
 ```
+
+### macOS: Docker for UBI/UBIFS (SPI-NAND only)
+
+Since `mtd-utils` is Linux-specific, macOS users building for **SPI-NAND devices** need Docker:
+
+```bash
+# Start Ubuntu container with current directory mounted
+docker run -it --rm -v "$PWD:/work" -w /work ubuntu:22.04 bash
+
+# Inside container, install tools
+apt-get update && apt-get install -y mtd-utils
+
+# Now run lf commands as normal
+./lf build rootfs rootfs-alpine.tar.gz --device pico-pro-max -o images/rootfs.img
+exit
+```
+
+**For SD Card devices** (pico, pico-pi, pico-zero), no Docker needed - use ext4 directly.
 
 ### Source Materials
 

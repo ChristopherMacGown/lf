@@ -119,6 +119,17 @@ pub fn build_rootfs_img(
     output_path: &Path,
     profile: &DeviceProfile,
 ) -> Result<(), String> {
+    // Check platform
+    #[cfg(target_os = "macos")]
+    {
+        eprintln!("WARNING: UBI/UBIFS tools (mtd-utils) are not available on macOS.");
+        eprintln!("Options:");
+        eprintln!("  1. Use Docker: docker run -it -v $PWD:/work ubuntu:22.04");
+        eprintln!("     Then: apt-get update && apt-get install -y mtd-utils");
+        eprintln!("  2. Use a Linux VM or build server");
+        eprintln!("  3. For SD Card devices, create ext4 images instead (see BUILD_GUIDE.md)");
+        eprintln!();
+    }
     let temp_dir = std::env::temp_dir().join(format!("lf_rootfs_{}", std::process::id()));
     let extract_dir = temp_dir.join("rootfs");
     let ubifs_path = temp_dir.join("rootfs.ubifs");

@@ -6,6 +6,7 @@ mod env;
 mod firmware;
 mod flash;
 mod loader;
+mod project;
 mod rc4;
 mod rootfs;
 mod usb_protocol;
@@ -26,6 +27,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Initialize a new firmware project
+    Init {
+        /// Project name
+        name: String,
+        /// Device profile (e.g., pico-pro-max)
+        #[arg(long)]
+        device: String,
+    },
     /// Device management
     Device {
         #[command(subcommand)]
@@ -450,6 +459,49 @@ fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String]) {
     println!("Environment image written to {}", output);
 }
 
+fn cmd_init(name: &str, device: &str) {
+    // Validate device exists
+    if devices::get_device(device).is_none() {
+        eprintln!("Unknown device: {device}");
+        eprintln!("Available devices:");
+        for d in devices::list_devices() {
+            eprintln!("  {d}");
+        }
+        std::process::exit(1);
+    }
+
+    let project_dir = Path::new(name);
+
+    if project_dir.exists() {
+        eprintln!("Directory already exists: {name}");
+        std::process::exit(1);
+    }
+
+    println!("Initializing firmware project: {name}");
+    println!("  Device: {device}");
+
+    // Create project structure
+    if let Err(e) = project::init_project_structure(project_dir) {
+        eprintln!("Failed to create project structure: {e}");
+        std::process::exit(1);
+    }
+
+    // Generate lf.toml
+    let config_content = project::generate_default_config(name, device);
+    let config_path = project_dir.join("lf.toml");
+    if let Err(e) = std::fs::write(&config_path, config_content) {
+        eprintln!("Failed to write lf.toml: {e}");
+        std::process::exit(1);
+    }
+
+    println!("\n✓ Project initialized successfully!");
+    println!("\nNext steps:");
+    println!("  cd {name}");
+    println!("  # Edit lf.toml to configure your build");
+    println!("  # Place kernel/uboot sources in sources/ or configure prebuilt paths");
+    println!("  lf build");
+}
+
 fn cmd_build_rootfs(source: &str, device_name: &str, output: &str) {
     let source_path = Path::new(source);
     let output_path = Path::new(output);
@@ -758,6 +810,7 @@ fn main() {
     let cli = Cli::parse();
     let device = cli.device.as_deref();
     match cli.command {
+        Command::Init { name, device } => cmd_init(&name, &device),
         Command::Device { action } => match action {
             DeviceAction::List => cmd_device_list(),
             DeviceAction::Shell { serial } => {

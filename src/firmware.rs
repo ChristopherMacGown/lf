@@ -156,3 +156,159 @@ fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware, String> {
         entries,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal valid RKAF image with one partition entry.
+    fn make_rkaf(model: &str, mfr: &str, name: &str, path: &str, flash_offset: u32, payload: &[u8]) -> Vec<u8> {
+        let data_offset = RKAF_HEADER_SIZE + RKAF_ENTRY_SIZE;
+        let total = data_offset + payload.len();
+        let mut buf = vec![0u8; total];
+
+        buf[0..4].copy_from_slice(b"RKAF");
+        let mb = model.as_bytes();
+        buf[0x08..0x08 + mb.len().min(63)].copy_from_slice(&mb[..mb.len().min(63)]);
+        let fb = mfr.as_bytes();
+        buf[0x48..0x48 + fb.len().min(63)].copy_from_slice(&fb[..fb.len().min(63)]);
+        buf[0x88..0x8C].copy_from_slice(&1u32.to_le_bytes());
+
+        let base = RKAF_HEADER_SIZE;
+        let nb = name.as_bytes();
+        buf[base..base + nb.len().min(31)].copy_from_slice(&nb[..nb.len().min(31)]);
+        let pb = path.as_bytes();
+        buf[base + 0x20..base + 0x20 + pb.len().min(63)].copy_from_slice(&pb[..pb.len().min(63)]);
+        buf[base + 0x60..base + 0x64].copy_from_slice(&(data_offset as u32).to_le_bytes());
+        buf[base + 0x64..base + 0x68].copy_from_slice(&flash_offset.to_le_bytes());
+        buf[base + 0x68..base + 0x6C].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf[base + 0x6C..base + 0x70].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+        buf[data_offset..].copy_from_slice(payload);
+        buf
+    }
+
+    /// Wrap an RKAF image inside an RKFW container with a fake boot section.
+    fn make_rkfw(rkaf: &[u8], boot: &[u8]) -> Vec<u8> {
+        let boot_offset = RKFW_HEADER_SIZE;
+        let fw_offset = boot_offset + boot.len();
+        let total = fw_offset + rkaf.len();
+        let mut buf = vec![0u8; total];
+
+        buf[0..4].copy_from_slice(b"RKFW");
+        buf[0x06..0x0A].copy_from_slice(&1u32.to_le_bytes()); // version
+        buf[0x15..0x19].copy_from_slice(&0x11u32.to_le_bytes()); // chip_type
+        buf[0x19..0x1D].copy_from_slice(&(boot_offset as u32).to_le_bytes());
+        buf[0x1D..0x21].copy_from_slice(&(boot.len() as u32).to_le_bytes());
+        buf[0x21..0x25].copy_from_slice(&(fw_offset as u32).to_le_bytes());
+        buf[0x25..0x29].copy_from_slice(&(rkaf.len() as u32).to_le_bytes());
+
+        buf[boot_offset..boot_offset + boot.len()].copy_from_slice(boot);
+        buf[fw_offset..].copy_from_slice(rkaf);
+        buf
+    }
+
+    #[test]
+    fn parse_rkaf_basic() {
+        let payload = vec![0xAA; 64];
+        let data = make_rkaf("TestModel", "TestMfr", "boot", "/boot.img", 0x2000, &payload);
+        let fw = parse_firmware_data(data).unwrap();
+
+        assert!(fw.rkfw_header.is_none());
+        assert!(fw.boot_data().is_none());
+        assert_eq!(fw.model, "TestModel");
+        assert_eq!(fw.manufacturer, "TestMfr");
+        assert_eq!(fw.entries.len(), 1);
+        assert_eq!(fw.entries[0].name, "boot");
+        assert_eq!(fw.entries[0].path, "/boot.img");
+        assert_eq!(fw.entries[0].flash_offset, 0x2000);
+        assert_eq!(fw.entries[0].data_size, 64);
+    }
+
+    #[test]
+    fn parse_rkaf_entry_data() {
+        let payload = b"hello firmware data";
+        let data = make_rkaf("M", "F", "rootfs", "/rootfs.img", 0x4000, payload);
+        let fw = parse_firmware_data(data).unwrap();
+
+        let entry = &fw.entries[0];
+        assert_eq!(fw.entry_data(entry), payload);
+    }
+
+    #[test]
+    fn parse_rkfw_wrapping_rkaf() {
+        let payload = vec![0xBB; 32];
+        let rkaf = make_rkaf("Model", "Mfr", "parameter", "/parameter", 0x0000, &payload);
+        let boot = vec![0xCC; 128];
+        let data = make_rkfw(&rkaf, &boot);
+        let fw = parse_firmware_data(data).unwrap();
+
+        let hdr = fw.rkfw_header.as_ref().unwrap();
+        assert_eq!(hdr.chip_type, 0x11);
+        assert_eq!(hdr.boot_size, 128);
+        assert_eq!(fw.boot_data().unwrap(), boot.as_slice());
+        assert_eq!(fw.model, "Model");
+        assert_eq!(fw.entries.len(), 1);
+        assert_eq!(fw.entries[0].name, "parameter");
+    }
+
+    #[test]
+    fn error_file_too_small() {
+        let err = parse_firmware_data(vec![0; 3]).err().unwrap();
+        assert!(err.contains("too small"), "got: {err}");
+    }
+
+    #[test]
+    fn error_invalid_tag() {
+        let err = parse_firmware_data(vec![0; 100]).err().unwrap();
+        assert!(err.contains("Invalid firmware"), "got: {err}");
+    }
+
+    #[test]
+    fn error_truncated_rkaf_header() {
+        let mut data = vec![0u8; 50];
+        data[0..4].copy_from_slice(b"RKAF");
+        let err = parse_firmware_data(data).err().unwrap();
+        assert!(err.contains("truncated"), "got: {err}");
+    }
+
+    #[test]
+    fn error_zero_entries() {
+        let mut data = vec![0u8; RKAF_HEADER_SIZE];
+        data[0..4].copy_from_slice(b"RKAF");
+        // entry_count = 0 at 0x88
+        let err = parse_firmware_data(data).err().unwrap();
+        assert!(err.contains("no partition"), "got: {err}");
+    }
+
+    #[test]
+    fn error_entry_table_overflow() {
+        let mut data = vec![0u8; RKAF_HEADER_SIZE];
+        data[0..4].copy_from_slice(b"RKAF");
+        data[0x88..0x8C].copy_from_slice(&100u32.to_le_bytes()); // 100 entries but no space
+        let err = parse_firmware_data(data).err().unwrap();
+        assert!(err.contains("extends past"), "got: {err}");
+    }
+
+    #[test]
+    fn error_rkfw_boot_overflow() {
+        let mut data = vec![0u8; RKFW_HEADER_SIZE];
+        data[0..4].copy_from_slice(b"RKFW");
+        data[0x19..0x1D].copy_from_slice(&(RKFW_HEADER_SIZE as u32).to_le_bytes());
+        data[0x1D..0x21].copy_from_slice(&999999u32.to_le_bytes()); // boot_size way too big
+        let err = parse_firmware_data(data).err().unwrap();
+        assert!(err.contains("boot section extends"), "got: {err}");
+    }
+
+    #[test]
+    fn read_cstring_null_terminated() {
+        let data = b"hello\0world";
+        assert_eq!(read_cstring(data, 0, 11), "hello");
+    }
+
+    #[test]
+    fn read_cstring_max_length() {
+        let data = b"abcdefghij";
+        assert_eq!(read_cstring(data, 0, 5), "abcde");
+    }
+}

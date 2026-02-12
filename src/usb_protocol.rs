@@ -404,6 +404,7 @@ impl DeviceCtx {
     /// Upload boot loader via USB control transfers (maskrom mode).
     /// Parses the LDR/BOOT header to extract separate 471 and 472 code
     /// entries, then uploads each via vendor request control transfers.
+    /// If ucRc4Flag is set (data is plain), RC4-encrypts before sending.
     pub fn maskrom_upload(&self, boot_data: &[u8]) -> Result<(), String> {
         if boot_data.len() < 102 {
             return Err("Boot data too small for LDR header".to_string());
@@ -716,5 +717,94 @@ pub fn wait_for_device(
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cbw_signature_and_tag() {
+        let cbw = build_cbw(0xDEADBEEF, 512, FLAG_IN, 6, 0x14, 0x00, 0x1000, 1);
+        assert_eq!(cbw.len(), 31);
+        // Signature: big-endian "USBC"
+        assert_eq!(&cbw[0..4], &0x55534243u32.to_be_bytes());
+        // Tag: big-endian
+        assert_eq!(&cbw[4..8], &0xDEADBEEFu32.to_be_bytes());
+    }
+
+    #[test]
+    fn cbw_data_length_little_endian() {
+        let cbw = build_cbw(1, 0x00020000, FLAG_OUT, 10, 0x15, 0x00, 0, 256);
+        // data_len at bytes 8..12 is little-endian
+        assert_eq!(&cbw[8..12], &0x00020000u32.to_le_bytes());
+    }
+
+    #[test]
+    fn cbw_flag_and_opcode() {
+        let cbw = build_cbw(1, 0, FLAG_IN, 6, 0xAA, 0xBB, 0, 0);
+        assert_eq!(cbw[0x0C], FLAG_IN);
+        assert_eq!(cbw[0x0D], 0); // lun
+        assert_eq!(cbw[0x0E], 6); // cmdlen
+        assert_eq!(cbw[0x0F], 0xAA); // opcode
+        assert_eq!(cbw[0x10], 0xBB); // subcode
+    }
+
+    #[test]
+    fn cbw_address_big_endian() {
+        let cbw = build_cbw(1, 0, FLAG_IN, 10, 0x14, 0x00, 0x12345678, 0x0100);
+        assert_eq!(&cbw[0x11..0x15], &0x12345678u32.to_be_bytes());
+        assert_eq!(&cbw[0x16..0x18], &0x0100u16.to_be_bytes());
+    }
+
+    #[test]
+    fn csw_parse_valid() {
+        let mut buf = [0u8; 13];
+        buf[0..4].copy_from_slice(&CSW_SIGNATURE.to_be_bytes());
+        buf[4..8].copy_from_slice(&0xAABBCCDDu32.to_be_bytes());
+        buf[0x0C] = 0; // status OK
+        assert_eq!(parse_csw(&buf, 0xAABBCCDD).unwrap(), 0);
+    }
+
+    #[test]
+    fn csw_parse_nonzero_status() {
+        let mut buf = [0u8; 13];
+        buf[0..4].copy_from_slice(&CSW_SIGNATURE.to_be_bytes());
+        buf[4..8].copy_from_slice(&42u32.to_be_bytes());
+        buf[0x0C] = 1; // status error
+        assert_eq!(parse_csw(&buf, 42).unwrap(), 1);
+    }
+
+    #[test]
+    fn csw_bad_signature() {
+        let mut buf = [0u8; 13];
+        buf[0..4].copy_from_slice(&0x00000000u32.to_be_bytes());
+        buf[4..8].copy_from_slice(&1u32.to_be_bytes());
+        let err = parse_csw(&buf, 1).err().unwrap();
+        assert!(err.contains("bad CSW signature"), "got: {err}");
+    }
+
+    #[test]
+    fn csw_tag_mismatch() {
+        let mut buf = [0u8; 13];
+        buf[0..4].copy_from_slice(&CSW_SIGNATURE.to_be_bytes());
+        buf[4..8].copy_from_slice(&99u32.to_be_bytes());
+        let err = parse_csw(&buf, 100).err().unwrap();
+        assert!(err.contains("tag mismatch"), "got: {err}");
+    }
+
+    #[test]
+    fn chip_name_known_pid() {
+        assert_eq!(chip_name_for_pid(0x110c), Some("RK1106"));
+        assert_eq!(chip_name_for_pid(0x350b), Some("RK3588"));
+        assert_eq!(chip_name_for_pid(0x330d), Some("PX30"));
+    }
+
+    #[test]
+    fn chip_name_unknown_pid() {
+        assert_eq!(chip_name_for_pid(0x0019), None);
+        assert_eq!(chip_name_for_pid(0x0000), None);
+        assert_eq!(chip_name_for_pid(0xFFFF), None);
     }
 }

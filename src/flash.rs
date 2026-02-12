@@ -172,3 +172,50 @@ pub fn upgrade_firmware(dev: &DeviceCtx, fw: &Firmware) -> Result<(), String> {
     println!("Firmware upgrade complete, device resetting");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_entry(name: &str, path: &str, flash_offset: u32, data_size: u32) -> FirmwareEntry {
+        FirmwareEntry {
+            name: name.to_string(),
+            path: path.to_string(),
+            data_offset: 0,
+            flash_offset,
+            padded_size: data_size,
+            data_size,
+        }
+    }
+
+    #[test]
+    fn should_write_normal_entry() {
+        let e = make_entry("boot", "/boot.img", 0x2000, 1024);
+        assert!(should_write(&e));
+    }
+
+    #[test]
+    fn should_write_skip_marker_offset() {
+        let e = make_entry("skip", "/skip.img", 0xFFFFFFFF, 1024);
+        assert!(!should_write(&e));
+    }
+
+    #[test]
+    fn should_write_zero_size() {
+        let e = make_entry("empty", "/empty.img", 0x2000, 0);
+        assert!(!should_write(&e));
+    }
+
+    #[test]
+    fn should_write_self_path() {
+        let e = make_entry("self", "SELF", 0x0000, 512);
+        assert!(!should_write(&e));
+    }
+
+    #[test]
+    fn should_write_all_conditions_combined() {
+        // SELF path but also skip marker — should still be false
+        let e = make_entry("x", "SELF", 0xFFFFFFFF, 0);
+        assert!(!should_write(&e));
+    }
+}

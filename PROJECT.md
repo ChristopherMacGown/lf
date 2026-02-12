@@ -14,9 +14,9 @@
    - `flash.c / .h` — High-level flash orchestration
    - `rc4.c / .h` — RC4 cipher (for maskrom boot)
    - `crc16.c / .h` — CRC-16 (for maskrom boot)
-4. The tool must accept: `mytool UF <firmware_file_path>`
+4. The tool must accept: `lf flash <firmware_file_path>`
 
-**DONE-WHEN:** `mytool UF test.img` compiles, runs, and prints "Usage" or "File not found" depending on arguments.
+**DONE-WHEN:** `lf flash test.img` compiles, runs, and prints "Usage" or "File not found" depending on arguments.
 
 ---
 
@@ -90,7 +90,7 @@ struct device_ctx {
 };
 ```
 
-**DONE-WHEN:** Running `mytool UF test.img` with a Luckfox Pico connected in loader mode prints:
+**DONE-WHEN:** Running `lf flash test.img` with a Luckfox Pico connected in loader mode prints:
 ```
 Found device: RK1106 (pid=0x110c), mode=loader
 Endpoint IN: 0x81, OUT: 0x02
@@ -445,7 +445,7 @@ All entries are listed with their names, flash offsets, and data sizes. No entry
 
 ---
 
-## WO-005: Flash Orchestration (Main UF Flow)
+## WO-005: Flash Orchestration (Main Flash Flow)
 
 **Objective:** Write each partition from the firmware image to the device's flash.
 
@@ -532,7 +532,7 @@ function write_partition(ctx, entry, rkaf_data):
 
 **DONE-WHEN:** With a Luckfox Pico in loader mode and a valid firmware image:
 ```
-$ mytool UF update.img
+$ lf flash update.img
 Found device: RK1106 (pid=0x110c), mode=loader
 Flash size: 131072 sectors (64 MB)
 Capabilities: 0x<hex>
@@ -718,7 +718,7 @@ function maskrom_upload(ctx, boot_data, boot_length, use_rc4=true):
 
 ### Integration with Main Flow
 ```
-function main_uf(firmware_path):
+function main_flash(firmware_path):
     firmware = parse_firmware(firmware_path)
     ctx = open_device()
 
@@ -736,7 +736,7 @@ function main_uf(firmware_path):
 
 **DONE-WHEN:** With a Luckfox Pico in maskrom mode:
 ```
-$ mytool UF update.img
+$ lf flash update.img
 Found device: RK1106 (pid=0x110c), mode=maskrom
 Device in maskrom mode, uploading boot loader...
 Boot upload complete, waiting for device...
@@ -778,7 +778,7 @@ Update after each WriteLBA chunk.
 2. **WO-002** → USB device discovery
 3. **WO-003** → Wire protocol (TestUnitReady, ReadFlashInfo, ReadCapability first, then WriteLBA)
 4. **WO-004** → Firmware parsing (test with a real .img file)
-5. **WO-005** → Flash orchestration (the main UF flow)
+5. **WO-005** → Flash orchestration (the main flash flow)
 6. **WO-007** → Error handling
 7. **WO-006** → Maskrom boot (optional, only needed if devices arrive in maskrom mode)
 

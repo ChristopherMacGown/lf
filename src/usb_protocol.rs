@@ -498,6 +498,92 @@ impl DeviceCtx {
     }
 }
 
+pub struct DeviceInfo {
+    pub pid: u16,
+    pub chip_name: String,
+    pub mode: String,
+    pub manufacturer: Option<String>,
+    pub product: Option<String>,
+    pub serial: Option<String>,
+}
+
+pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
+    let ctx = Context::new().map_err(|e| format!("Failed to init libusb: {e}"))?;
+    let mut devices = Vec::new();
+
+    for device in ctx
+        .devices()
+        .map_err(|e| format!("Failed to list USB devices: {e}"))?
+        .iter()
+    {
+        let desc = match device.device_descriptor() {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+
+        if desc.vendor_id() != ROCKCHIP_VID {
+            continue;
+        }
+
+        let pid = desc.product_id();
+
+        // Read string descriptors (best-effort, no interface claim needed)
+        let (manufacturer, product, serial) = device
+            .open()
+            .ok()
+            .and_then(|h| {
+                let lang = h
+                    .read_languages(Duration::from_millis(200))
+                    .ok()?
+                    .into_iter()
+                    .next()?;
+                let mfr = h
+                    .read_manufacturer_string(lang, &desc, Duration::from_millis(200))
+                    .ok()
+                    .filter(|s| !s.is_empty());
+                let prod = h
+                    .read_product_string(lang, &desc, Duration::from_millis(200))
+                    .ok()
+                    .filter(|s| !s.is_empty());
+                let ser = h
+                    .read_serial_number_string(lang, &desc, Duration::from_millis(200))
+                    .ok()
+                    .filter(|s| !s.is_empty());
+                Some((mfr, prod, ser))
+            })
+            .unwrap_or((None, None, None));
+
+        if let Some(chip_name) = chip_name_for_pid(pid) {
+            // Known maskrom/loader PID — detect mode
+            let bcd_loader = (desc.usb_version().sub_minor() & 0x01) == 1;
+            let has_strings = manufacturer.is_some();
+            let maskrom = !bcd_loader && !has_strings;
+            let mode = if maskrom { "maskrom" } else { "loader" };
+
+            devices.push(DeviceInfo {
+                pid,
+                chip_name: chip_name.to_string(),
+                mode: mode.to_string(),
+                manufacturer,
+                product,
+                serial,
+            });
+        } else {
+            // Unknown PID (e.g. 0x0019) — device is running
+            devices.push(DeviceInfo {
+                pid,
+                chip_name: product.clone().unwrap_or_else(|| format!("0x{pid:04x}")),
+                mode: "running".to_string(),
+                manufacturer,
+                product,
+                serial,
+            });
+        }
+    }
+
+    Ok(devices)
+}
+
 pub fn open_device() -> Result<DeviceCtx, String> {
     let ctx = Context::new().map_err(|e| format!("Failed to init libusb: {e}"))?;
 

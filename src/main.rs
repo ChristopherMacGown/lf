@@ -18,7 +18,7 @@ fn usage(prog: &str) -> ! {
 }
 
 fn cmd_device_list() {
-    let dev = match usb_protocol::open_device() {
+    let devices = match usb_protocol::list_devices() {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{e}");
@@ -26,12 +26,24 @@ fn cmd_device_list() {
         }
     };
 
-    let mode = if dev.maskrom { "maskrom" } else { "loader" };
-    println!(
-        "Found device: {} (pid=0x{:04x}), mode={}",
-        dev.chip_name, dev.pid, mode
-    );
-    println!("Endpoint IN: 0x{:02x}, OUT: 0x{:02x}", dev.epin, dev.epout);
+    if devices.is_empty() {
+        println!("No Rockchip devices found.");
+        return;
+    }
+
+    for dev in &devices {
+        print!(
+            "Found device: {} (pid=0x{:04x}), mode={}",
+            dev.chip_name, dev.pid, dev.mode
+        );
+        if let Some(ref mfr) = dev.manufacturer {
+            print!(", manufacturer={mfr}");
+        }
+        if let Some(ref ser) = dev.serial {
+            print!(", serial={ser}");
+        }
+        println!();
+    }
 }
 
 fn print_firmware_info(fw: &firmware::Firmware) {

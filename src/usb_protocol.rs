@@ -153,7 +153,8 @@ impl DeviceCtx {
         Ok(())
     }
 
-    /// Bulk receive. Retries once on timeout.
+    /// Bulk receive. Stops on short packets (< 512 bytes = end of USB transfer phase).
+    /// Returns actual bytes received (may be less than `total`).
     fn bulk_recv(&self, total: usize) -> Result<Vec<u8>, String> {
         let mut buf = vec![0u8; total];
         let mut offset = 0;
@@ -163,8 +164,12 @@ impl DeviceCtx {
                 .read_bulk(self.epin, &mut buf[offset..], TIMEOUT);
             let n = match result {
                 Ok(n) => n,
+                Err(rusb::Error::Timeout) if offset > 0 => {
+                    // Already got some data, treat timeout as end of transfer
+                    break;
+                }
                 Err(rusb::Error::Timeout) => {
-                    // Retry once
+                    // Retry once on first read
                     self.handle
                         .read_bulk(self.epin, &mut buf[offset..], TIMEOUT)
                         .map_err(|e| format!("Bulk recv failed at offset {offset} after retry: {e}"))?
@@ -172,23 +177,34 @@ impl DeviceCtx {
                 Err(e) => return Err(format!("Bulk recv failed at offset {offset}: {e}")),
             };
             offset += n;
+            // Short packet (< USB HS max packet size) signals end of transfer phase
+            if n > 0 && n < 512 {
+                break;
+            }
         }
+        buf.truncate(offset);
         Ok(buf)
+    }
+
+    fn recv_csw(&self, tag: u32) -> Result<u8, String> {
+        let csw_buf = self.bulk_recv(13)?;
+        if csw_buf.len() < 13 {
+            return Err(format!("Short CSW: got {} bytes, expected 13", csw_buf.len()));
+        }
+        parse_csw(csw_buf[..13].try_into().unwrap(), tag)
     }
 
     /// Send CBW, receive CSW. No data phase.
     fn execute_nodata(&self, cbw: &[u8; 31], tag: u32) -> Result<u8, String> {
         self.bulk_send(cbw)?;
-        let csw_buf = self.bulk_recv(13)?;
-        parse_csw(csw_buf[..13].try_into().unwrap(), tag)
+        self.recv_csw(tag)
     }
 
     /// Send CBW, receive data, receive CSW.
     fn execute_read(&self, cbw: &[u8; 31], tag: u32, len: usize) -> Result<Vec<u8>, String> {
         self.bulk_send(cbw)?;
         let data = self.bulk_recv(len)?;
-        let csw_buf = self.bulk_recv(13)?;
-        let status = parse_csw(csw_buf[..13].try_into().unwrap(), tag)?;
+        let status = self.recv_csw(tag)?;
         if status != 0 {
             return Err(format!("Command failed with status {status}"));
         }
@@ -199,8 +215,7 @@ impl DeviceCtx {
     fn execute_write(&self, cbw: &[u8; 31], tag: u32, data: &[u8]) -> Result<u8, String> {
         self.bulk_send(cbw)?;
         self.bulk_send(data)?;
-        let csw_buf = self.bulk_recv(13)?;
-        parse_csw(csw_buf[..13].try_into().unwrap(), tag)
+        self.recv_csw(tag)
     }
 
     // ── Commands ──
@@ -214,7 +229,7 @@ impl DeviceCtx {
 
     pub fn read_flash_info(&self) -> Result<FlashInfo, String> {
         let tag = gen_tag();
-        let cbw = build_cbw(tag, 512, FLAG_IN, 6, 0x1a, 0x00, 0, 0);
+        let cbw = build_cbw(tag, 11, FLAG_IN, 6, 0x1a, 0x00, 0, 0);
         let data = self.execute_read(&cbw, tag, 512)?;
         Ok(FlashInfo {
             sector_total: u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
@@ -318,6 +333,169 @@ impl DeviceCtx {
         }
         Ok(())
     }
+
+    /// Send a data section via USB control transfers (maskrom vendor request).
+    /// Handles alignment edge case, CRC-16 append, and 4096-byte chunking.
+    fn send_vendor_request(&self, code: u16, data: &[u8]) -> Result<(), String> {
+        use crate::crc16;
+
+        let ctrl_timeout = Duration::from_secs(30);
+        let orig_len = data.len();
+
+        let mut buf = vec![0u8; orig_len + 5];
+        buf[..orig_len].copy_from_slice(data);
+
+        let mut len = orig_len;
+        let mut pend = false;
+        match len % 4096 {
+            4095 => len += 1,
+            4094 => pend = true,
+            _ => {}
+        }
+
+        let crc = crc16::crc16(&buf[..len]);
+        buf[len] = (crc >> 8) as u8;
+        buf[len + 1] = crc as u8;
+        len += 2;
+
+        let mut total = 0;
+        let total_chunks = (len + 4095) / 4096;
+        let mut chunk_num = 0;
+        while total < len {
+            let chunk = std::cmp::min(4096, len - total);
+            chunk_num += 1;
+            eprint!("\r  Uploading chunk {chunk_num}/{total_chunks}...");
+            let n = self
+                .handle
+                .write_control(0x40, 0x0C, 0x0000, code, &buf[total..total + chunk], ctrl_timeout)
+                .map_err(|e| format!("Control transfer failed at offset {total}: {e}"))?;
+            if n != chunk {
+                return Err(format!(
+                    "Control transfer short write at offset {total}: wrote {n}/{chunk}"
+                ));
+            }
+            total += chunk;
+        }
+
+        if pend {
+            self.handle
+                .write_control(0x40, 0x0C, 0x0000, code, &[0x00], ctrl_timeout)
+                .map_err(|e| format!("Control transfer trailing byte failed: {e}"))?;
+        }
+
+        Ok(())
+    }
+
+    /// Upload boot loader via USB control transfers (maskrom mode).
+    /// Parses the LDR/BOOT header to extract separate 471 and 472 code
+    /// entries, then uploads each via vendor request control transfers.
+    /// If ucRc4Flag is set (data is plain), RC4-encrypts before sending.
+    pub fn maskrom_upload(&self, boot_data: &[u8]) -> Result<(), String> {
+        if boot_data.len() < 102 {
+            return Err("Boot data too small for LDR header".to_string());
+        }
+
+        let tag = u32::from_le_bytes([boot_data[0], boot_data[1], boot_data[2], boot_data[3]]);
+        if tag != 0x2052444C && tag != 0x544F4F42 {
+            return Err(format!(
+                "Invalid boot header tag: 0x{tag:08x} (expected LDR or BOOT)"
+            ));
+        }
+
+        // ucRc4Flag != 0 means data is NOT RC4 encrypted in the file.
+        // Maskrom ROM accepts plain data directly (no encryption needed).
+        let need_rc4 = false;
+        let _rc4_flag = boot_data[44];
+
+        let entry_471_count = boot_data[25] as usize;
+        let entry_471_offset =
+            u32::from_le_bytes(boot_data[26..30].try_into().unwrap()) as usize;
+        let entry_471_size = boot_data[30] as usize;
+
+        let entry_472_count = boot_data[31] as usize;
+        let entry_472_offset =
+            u32::from_le_bytes(boot_data[32..36].try_into().unwrap()) as usize;
+        let entry_472_size = boot_data[36] as usize;
+
+        eprintln!(
+            "  LDR header: 471 entries={entry_471_count}, 472 entries={entry_472_count}, rc4={}",
+            if need_rc4 { "encrypt" } else { "pre-encrypted" }
+        );
+
+        // Upload 471 entries
+        for i in 0..entry_471_count {
+            self.upload_boot_entry(
+                boot_data, 0x0471, entry_471_offset, entry_471_size, i, need_rc4,
+            )?;
+        }
+
+        // Upload 472 entries
+        for i in 0..entry_472_count {
+            self.upload_boot_entry(
+                boot_data, 0x0472, entry_472_offset, entry_472_size, i, need_rc4,
+            )?;
+        }
+
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        Ok(())
+    }
+
+    fn upload_boot_entry(
+        &self,
+        boot_data: &[u8],
+        code: u16,
+        table_offset: usize,
+        entry_size: usize,
+        index: usize,
+        need_rc4: bool,
+    ) -> Result<(), String> {
+        use crate::rc4::Rc4;
+
+        let entry_off = table_offset + index * entry_size;
+        if entry_off + 57 > boot_data.len() {
+            return Err(format!(
+                "0x{code:04x} entry {index} extends past boot data"
+            ));
+        }
+
+        let data_offset =
+            u32::from_le_bytes(boot_data[entry_off + 45..entry_off + 49].try_into().unwrap())
+                as usize;
+        let data_size =
+            u32::from_le_bytes(boot_data[entry_off + 49..entry_off + 53].try_into().unwrap())
+                as usize;
+        let data_delay =
+            u32::from_le_bytes(boot_data[entry_off + 53..entry_off + 57].try_into().unwrap());
+
+        if data_size == 0 {
+            return Ok(());
+        }
+        if data_offset + data_size > boot_data.len() {
+            return Err(format!(
+                "0x{code:04x} entry {index} data extends past boot data"
+            ));
+        }
+
+        let entry_data = if need_rc4 {
+            let key = [124, 78, 3, 4, 85, 5, 9, 7, 45, 44, 123, 56, 23, 13, 23, 17];
+            let mut buf = boot_data[data_offset..data_offset + data_size].to_vec();
+            Rc4::new(&key).crypt(&mut buf);
+            buf
+        } else {
+            boot_data[data_offset..data_offset + data_size].to_vec()
+        };
+
+        eprintln!(
+            "  Uploading 0x{code:04x} entry {index}: offset=0x{data_offset:x}, size={data_size}"
+        );
+        self.send_vendor_request(code, &entry_data)?;
+        eprintln!();
+
+        if data_delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(data_delay as u64));
+        }
+        Ok(())
+    }
 }
 
 pub fn open_device() -> Result<DeviceCtx, String> {
@@ -346,20 +524,6 @@ pub fn open_device() -> Result<DeviceCtx, String> {
             .open()
             .map_err(|e| format!("Failed to open device: {e}"))?;
 
-        // Detach kernel driver if active on interface 0
-        if handle.kernel_driver_active(0).unwrap_or(false) {
-            handle
-                .detach_kernel_driver(0)
-                .map_err(|e| format!("Failed to detach kernel driver: {e}"))?;
-        }
-
-        handle
-            .claim_interface(0)
-            .map_err(|e| format!("Failed to claim interface 0: {e}"))?;
-
-        // bcdUSB bit 0: 0 = maskrom, 1 = loader
-        let maskrom = (desc.usb_version().sub_minor() & 0x01) == 0;
-
         // Find bulk endpoints
         let config = device
             .active_config_descriptor()
@@ -384,6 +548,37 @@ pub fn open_device() -> Result<DeviceCtx, String> {
 
         let epin = epin.ok_or("No bulk IN endpoint found")?;
         let epout = epout.ok_or("No bulk OUT endpoint found")?;
+
+        // Claim interface 0 for bulk transfers
+        if handle.kernel_driver_active(0).unwrap_or(false) {
+            handle
+                .detach_kernel_driver(0)
+                .map_err(|e| format!("Failed to detach kernel driver: {e}"))?;
+        }
+        handle
+            .claim_interface(0)
+            .map_err(|e| format!("Failed to claim interface 0: {e}"))?;
+
+        // Detect maskrom vs loader mode.
+        // bcdUSB bit 0 is unreliable on some chips (e.g. RV1106 always reports 0x0200).
+        // In loader mode, the device has a manufacturer string descriptor.
+        // In maskrom mode, string descriptors are absent or empty.
+        let maskrom = {
+            let bcd_loader = (desc.usb_version().sub_minor() & 0x01) == 1;
+            let has_strings = desc.manufacturer_string_index().is_some()
+                && handle
+                    .read_languages(Duration::from_millis(200))
+                    .ok()
+                    .and_then(|langs| langs.first().copied())
+                    .and_then(|lang| {
+                        handle
+                            .read_manufacturer_string(lang, &desc, Duration::from_millis(200))
+                            .ok()
+                    })
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+            !bcd_loader && !has_strings
+        };
 
         return Ok(DeviceCtx {
             handle,

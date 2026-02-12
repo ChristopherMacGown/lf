@@ -104,10 +104,43 @@ fn cmd_flash(args: &[String]) {
     );
     println!("Endpoint IN: 0x{:02x}, OUT: 0x{:02x}", dev.epin, dev.epout);
 
-    if dev.maskrom {
-        eprintln!("Device is in maskrom mode. Maskrom boot upload not yet implemented.");
-        std::process::exit(1);
-    }
+    let dev = if dev.maskrom {
+        let boot_data = match &fw.boot_data {
+            Some(d) => d,
+            None => {
+                eprintln!("Device in maskrom mode but firmware has no boot section");
+                std::process::exit(1);
+            }
+        };
+        println!("Device in maskrom mode, uploading boot loader...");
+        if let Err(e) = dev.maskrom_upload(boot_data) {
+            eprintln!("Maskrom upload failed: {e}");
+            std::process::exit(1);
+        }
+        println!("Boot upload complete, waiting for device...");
+        drop(dev);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let dev = match usb_protocol::open_device() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("Failed to re-open device after boot upload: {e}");
+                std::process::exit(1);
+            }
+        };
+        let mode = if dev.maskrom { "maskrom" } else { "loader" };
+        println!(
+            "Found device: {} (pid=0x{:04x}), mode={}",
+            dev.chip_name, dev.pid, mode
+        );
+        if dev.maskrom {
+            eprintln!("Device still in maskrom mode after boot upload");
+            std::process::exit(1);
+        }
+        dev
+    } else {
+        dev
+    };
 
     if let Err(e) = flash::upgrade_firmware(&dev, &fw) {
         eprintln!("Flash failed: {e}");

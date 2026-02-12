@@ -77,8 +77,24 @@ fn should_write(entry: &FirmwareEntry) -> bool {
 }
 
 pub fn upgrade_firmware(dev: &DeviceCtx, fw: &Firmware) -> Result<(), String> {
-    if !dev.test_unit_ready()? {
-        return Err("Device not ready".to_string());
+    // Wait for device to be ready (may take a moment after maskrom→loader transition)
+    let mut ready = false;
+    for attempt in 1..=10 {
+        match dev.test_unit_ready() {
+            Ok(true) => {
+                ready = true;
+                break;
+            }
+            _ => {
+                if attempt < 10 {
+                    eprint!("\rWaiting for device to be ready (attempt {attempt}/10)...");
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+        }
+    }
+    if !ready {
+        return Err("Device not ready after 10 attempts".to_string());
     }
 
     let flash_info = dev.read_flash_info()?;

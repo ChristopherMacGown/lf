@@ -505,9 +505,23 @@ pub struct DeviceInfo {
     pub pid: u16,
     pub chip_name: String,
     pub mode: String,
+    pub path: String,
     pub manufacturer: Option<String>,
     pub product: Option<String>,
     pub serial: Option<String>,
+}
+
+/// Format a USB device's bus/port topology path (e.g. "1-2.3").
+/// Stable across reconnects as long as the physical port stays the same.
+pub fn usb_path<C: rusb::UsbContext>(device: &rusb::Device<C>) -> String {
+    let bus = device.bus_number();
+    match device.port_numbers() {
+        Ok(ports) if !ports.is_empty() => {
+            let ports: Vec<String> = ports.iter().map(|p| p.to_string()).collect();
+            format!("{bus}-{}", ports.join("."))
+        }
+        _ => format!("{bus}-{}", device.address()),
+    }
 }
 
 pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
@@ -556,6 +570,8 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
             })
             .unwrap_or((None, None, None));
 
+        let path = usb_path(&device);
+
         if let Some(chip_name) = chip_name_for_pid(pid) {
             // Known maskrom/loader PID — detect mode
             let bcd_loader = (desc.usb_version().sub_minor() & 0x01) == 1;
@@ -567,6 +583,7 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
                 pid,
                 chip_name: chip_name.to_string(),
                 mode: mode.to_string(),
+                path,
                 manufacturer,
                 product,
                 serial,
@@ -577,6 +594,7 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
                 pid,
                 chip_name: product.clone().unwrap_or_else(|| format!("0x{pid:04x}")),
                 mode: "running".to_string(),
+                path,
                 manufacturer,
                 product,
                 serial,
@@ -587,14 +605,67 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
     Ok(devices)
 }
 
-pub fn open_device(serial_filter: Option<&str>) -> Result<DeviceCtx, String> {
+pub fn open_device(
+    path_filter: Option<&str>,
+    serial_filter: Option<&str>,
+) -> Result<DeviceCtx, String> {
     let ctx = Context::new().map_err(|e| format!("Failed to init libusb: {e}"))?;
-
-    for device in ctx
+    let devices = ctx
         .devices()
-        .map_err(|e| format!("Failed to list USB devices: {e}"))?
-        .iter()
-    {
+        .map_err(|e| format!("Failed to list USB devices: {e}"))?;
+
+    // When a serial prefix is given, resolve it to a unique device first.
+    // This mirrors jj-style shortest-unique-prefix matching.
+    let target_path: Option<String> = if let Some(prefix) = serial_filter {
+        let mut matches: Vec<(String, String)> = Vec::new();
+        for device in devices.iter() {
+            let desc = match device.device_descriptor() {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            if desc.vendor_id() != ROCKCHIP_VID || chip_name_for_pid(desc.product_id()).is_none() {
+                continue;
+            }
+            let serial = device
+                .open()
+                .ok()
+                .and_then(|h| {
+                    let lang = h
+                        .read_languages(Duration::from_millis(200))
+                        .ok()?
+                        .into_iter()
+                        .next()?;
+                    h.read_serial_number_string(lang, &desc, Duration::from_millis(200))
+                        .ok()
+                })
+                .unwrap_or_default();
+            if serial.starts_with(prefix) {
+                matches.push((usb_path(&device), serial));
+            }
+        }
+        match matches.len() {
+            0 => {
+                return Err(format!(
+                    "No Rockchip device with serial matching prefix \"{prefix}\""
+                ))
+            }
+            1 => Some(matches.remove(0).0),
+            _ => {
+                let serials: Vec<&str> = matches.iter().map(|(_, s)| s.as_str()).collect();
+                return Err(format!(
+                    "Serial prefix \"{prefix}\" is ambiguous, matches: {}",
+                    serials.join(", ")
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    // Determine which path to match: explicit --device takes priority, then serial-resolved path
+    let match_path = path_filter.or(target_path.as_deref());
+
+    for device in devices.iter() {
         let desc = match device.device_descriptor() {
             Ok(d) => d,
             Err(_) => continue,
@@ -609,27 +680,15 @@ pub fn open_device(serial_filter: Option<&str>) -> Result<DeviceCtx, String> {
             None => continue,
         };
 
-        let handle = device
-            .open()
-            .map_err(|e| format!("Failed to open device: {e}"))?;
-
-        // Check serial filter before claiming interface
-        if let Some(filter) = serial_filter {
-            let serial_match = handle
-                .read_languages(Duration::from_millis(200))
-                .ok()
-                .and_then(|langs| langs.first().copied())
-                .and_then(|lang| {
-                    handle
-                        .read_serial_number_string(lang, &desc, Duration::from_millis(200))
-                        .ok()
-                })
-                .map(|s| s == filter)
-                .unwrap_or(false);
-            if !serial_match {
+        if let Some(path) = match_path {
+            if usb_path(&device) != path {
                 continue;
             }
         }
+
+        let handle = device
+            .open()
+            .map_err(|e| format!("Failed to open device: {e}"))?;
 
         // Find bulk endpoints
         let config = device
@@ -701,14 +760,14 @@ pub fn open_device(serial_filter: Option<&str>) -> Result<DeviceCtx, String> {
 
 /// Poll USB bus until a maskrom/loader device appears, with timeout.
 pub fn wait_for_device(
-    serial_filter: Option<&str>,
+    path_filter: Option<&str>,
     timeout_secs: u64,
 ) -> Result<DeviceCtx, String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        match open_device(serial_filter) {
+        match open_device(path_filter, None) {
             Ok(dev) => return Ok(dev),
             Err(_) if std::time::Instant::now() < deadline => {
                 eprint!("\rWaiting for device to appear (attempt {attempt})...");

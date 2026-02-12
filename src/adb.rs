@@ -106,7 +106,7 @@ pub struct AdbConn {
 
 impl AdbConn {
     /// Find and open an ADB device (VID 0x2207, ADB interface class 0xFF/0x42/0x01).
-    pub fn open(serial_filter: Option<&str>) -> Result<Self, String> {
+    pub fn open(path_filter: Option<&str>, serial_filter: Option<&str>) -> Result<Self, String> {
         let ctx = Context::new().map_err(|e| format!("Failed to init libusb: {e}"))?;
 
         for device in ctx
@@ -123,12 +123,19 @@ impl AdbConn {
                 continue;
             }
 
+            // Check path filter
+            if let Some(path) = path_filter {
+                if crate::usb_protocol::usb_path(&device) != path {
+                    continue;
+                }
+            }
+
             let handle = match device.open() {
                 Ok(h) => h,
                 Err(_) => continue,
             };
 
-            // Check serial filter
+            // Check serial prefix filter
             if let Some(filter) = serial_filter {
                 let serial_match = handle
                     .read_languages(Duration::from_millis(200))
@@ -139,7 +146,7 @@ impl AdbConn {
                             .read_serial_number_string(lang, &desc, Duration::from_millis(200))
                             .ok()
                     })
-                    .map(|s| s == filter)
+                    .map(|s| s.starts_with(filter))
                     .unwrap_or(false);
                 if !serial_match {
                     continue;

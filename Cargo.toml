@@ -6,4 +6,5 @@ edition = "2024"
 [dependencies]
 libc = "0.2"
 rand = "0.10.0"
+clap = { version = "4", features = ["derive"] }
 rusb = "0.9"

@@ -5,21 +5,114 @@ mod flash;
 mod rc4;
 mod usb_protocol;
 
-use std::env;
 use std::path::Path;
 
-fn usage(prog: &str) -> ! {
-    eprintln!("Usage: {prog} [--serial <serial>] <command>");
-    eprintln!();
-    eprintln!("Commands:");
-    eprintln!("  device list              List connected Rockchip devices");
-    eprintln!("  device shell             Open interactive ADB shell");
-    eprintln!("  firmware info <file>     Show firmware image contents");
-    eprintln!("  flash <firmware_file>    Flash firmware to device");
-    eprintln!("  read <sector> <count> <outfile>  Read sectors from flash");
-    eprintln!("  erase <sector> <count>   Erase sectors on flash");
-    eprintln!("  reset                    Reset device");
-    std::process::exit(1);
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "lf", about = "Luckfox flash tool")]
+struct Cli {
+    /// Target device by USB port path (from `lf device list`)
+    #[arg(long, global = true)]
+    device: Option<String>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Device management
+    Device {
+        #[command(subcommand)]
+        action: DeviceAction,
+    },
+    /// Firmware image inspection
+    Firmware {
+        #[command(subcommand)]
+        action: FirmwareAction,
+    },
+    /// Flash firmware to device
+    Flash { file: String },
+    /// Read sectors from flash
+    Read {
+        /// Filter by serial prefix (loader mode only)
+        #[arg(long)]
+        serial: Option<String>,
+        sector: u32,
+        count: u32,
+        outfile: String,
+    },
+    /// Erase sectors on flash
+    Erase {
+        /// Filter by serial prefix (loader mode only)
+        #[arg(long)]
+        serial: Option<String>,
+        sector: u32,
+        count: u32,
+    },
+    /// Reset device
+    Reset {
+        /// Filter by serial prefix (loader mode only)
+        #[arg(long)]
+        serial: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeviceAction {
+    /// List connected Rockchip devices (highlighted prefix = shortest unique --serial value)
+    List,
+    /// Open interactive ADB shell
+    Shell {
+        /// Filter by serial prefix (loader mode only)
+        #[arg(long)]
+        serial: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum FirmwareAction {
+    /// Show firmware image contents
+    Info { file: String },
+}
+
+/// For each serial, return the shortest prefix that uniquely identifies it
+/// among all the serials in the list. Returns the same length as the input;
+/// entries without a serial get prefix length 0.
+fn unique_prefix_lengths(serials: &[Option<&str>]) -> Vec<usize> {
+    serials
+        .iter()
+        .map(|s| {
+            let Some(s) = s else { return 0 };
+            let others: Vec<&str> = serials
+                .iter()
+                .filter_map(|o| *o)
+                .filter(|o| *o != *s)
+                .collect();
+            if others.is_empty() {
+                return 1.min(s.len());
+            }
+            // Find shortest prefix of s that doesn't match any other serial's prefix
+            for len in 1..=s.len() {
+                let prefix = &s[..len];
+                if !others.iter().any(|o| o.starts_with(prefix)) {
+                    return len;
+                }
+            }
+            s.len()
+        })
+        .collect()
+}
+
+/// Format a serial with the unique prefix highlighted in bold cyan
+/// and the remaining suffix dimmed.
+fn format_serial(serial: &str, prefix_len: usize) -> String {
+    let prefix_len = prefix_len.min(serial.len());
+    format!(
+        "\x1b[1;36m{}\x1b[0;2m{}\x1b[0m",
+        &serial[..prefix_len],
+        &serial[prefix_len..]
+    )
 }
 
 fn cmd_device_list() {
@@ -36,16 +129,19 @@ fn cmd_device_list() {
         return;
     }
 
-    for dev in &devices {
+    let serials: Vec<Option<&str>> = devices.iter().map(|d| d.serial.as_deref()).collect();
+    let prefix_lens = unique_prefix_lengths(&serials);
+
+    for (dev, prefix_len) in devices.iter().zip(prefix_lens.iter()) {
         print!(
-            "Found device: {} (pid=0x{:04x}), mode={}",
-            dev.chip_name, dev.pid, dev.mode
+            "Found device: {} (pid=0x{:04x}), mode={}, path={}",
+            dev.chip_name, dev.pid, dev.mode, dev.path
         );
         if let Some(ref mfr) = dev.manufacturer {
             print!(", manufacturer={mfr}");
         }
         if let Some(ref ser) = dev.serial {
-            print!(", serial={ser}");
+            print!(", serial={}", format_serial(ser, *prefix_len));
         }
         println!();
     }
@@ -88,17 +184,13 @@ fn load_firmware(path: &str) -> firmware::Firmware {
     }
 }
 
-fn cmd_firmware_info(args: &[String]) {
-    if args.is_empty() {
-        eprintln!("Usage: lf firmware info <file>");
-        std::process::exit(1);
-    }
-    let fw = load_firmware(&args[0]);
+fn cmd_firmware_info(file: &str) {
+    let fw = load_firmware(file);
     print_firmware_info(&fw);
 }
 
-fn open_or_die(serial: Option<&str>) -> usb_protocol::DeviceCtx {
-    match usb_protocol::open_device(serial) {
+fn open_or_die(path: Option<&str>, serial: Option<&str>) -> usb_protocol::DeviceCtx {
+    match usb_protocol::open_device(path, serial) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{e}");
@@ -116,8 +208,8 @@ fn print_device(dev: &usb_protocol::DeviceCtx) {
     println!("Endpoint IN: 0x{:02x}, OUT: 0x{:02x}", dev.epin, dev.epout);
 }
 
-fn cmd_device_shell(serial: Option<&str>) {
-    let conn = match adb::AdbConn::open(serial) {
+fn cmd_device_shell(path: Option<&str>, serial: Option<&str>) {
+    let conn = match adb::AdbConn::open(path, serial) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
@@ -131,16 +223,11 @@ fn cmd_device_shell(serial: Option<&str>) {
     }
 }
 
-fn cmd_flash(args: &[String], serial: Option<&str>) {
-    if args.is_empty() {
-        eprintln!("Usage: lf flash <firmware_file>");
-        std::process::exit(1);
-    }
-
-    let fw = load_firmware(&args[0]);
+fn cmd_flash(file: &str, path: Option<&str>) {
+    let fw = load_firmware(file);
     print_firmware_info(&fw);
 
-    let dev = open_or_die(serial);
+    let dev = open_or_die(path, None);
     print_device(&dev);
 
     let dev = if dev.maskrom {
@@ -159,7 +246,7 @@ fn cmd_flash(args: &[String], serial: Option<&str>) {
         println!("Boot upload complete, waiting for device...");
         drop(dev);
 
-        let dev = match usb_protocol::wait_for_device(serial, 10) {
+        let dev = match usb_protocol::wait_for_device(path, 10) {
             Ok(d) => {
                 eprintln!();
                 d
@@ -186,23 +273,8 @@ fn cmd_flash(args: &[String], serial: Option<&str>) {
     }
 }
 
-fn cmd_read(args: &[String], serial: Option<&str>) {
-    if args.len() < 3 {
-        eprintln!("Usage: lf read <sector> <count> <outfile>");
-        std::process::exit(1);
-    }
-
-    let sector: u32 = args[0].parse().unwrap_or_else(|_| {
-        eprintln!("Invalid sector number: {}", args[0]);
-        std::process::exit(1);
-    });
-    let count: u32 = args[1].parse().unwrap_or_else(|_| {
-        eprintln!("Invalid count: {}", args[1]);
-        std::process::exit(1);
-    });
-    let outfile = &args[2];
-
-    let dev = open_or_die(serial);
+fn cmd_read(sector: u32, count: u32, outfile: &str, path: Option<&str>, serial: Option<&str>) {
+    let dev = open_or_die(path, serial);
     print_device(&dev);
 
     println!("Reading {count} sectors starting at sector {sector}...");
@@ -221,22 +293,8 @@ fn cmd_read(args: &[String], serial: Option<&str>) {
     println!("Wrote {} bytes to {outfile}", data.len());
 }
 
-fn cmd_erase(args: &[String], serial: Option<&str>) {
-    if args.len() < 2 {
-        eprintln!("Usage: lf erase <sector> <count>");
-        std::process::exit(1);
-    }
-
-    let sector: u32 = args[0].parse().unwrap_or_else(|_| {
-        eprintln!("Invalid sector number: {}", args[0]);
-        std::process::exit(1);
-    });
-    let count: u32 = args[1].parse().unwrap_or_else(|_| {
-        eprintln!("Invalid count: {}", args[1]);
-        std::process::exit(1);
-    });
-
-    let dev = open_or_die(serial);
+fn cmd_erase(sector: u32, count: u32, path: Option<&str>, serial: Option<&str>) {
+    let dev = open_or_die(path, serial);
     print_device(&dev);
 
     println!("Erasing {count} sectors starting at sector {sector}...");
@@ -247,8 +305,8 @@ fn cmd_erase(args: &[String], serial: Option<&str>) {
     println!("Erase complete");
 }
 
-fn cmd_reset(serial: Option<&str>) {
-    let dev = open_or_die(serial);
+fn cmd_reset(path: Option<&str>, serial: Option<&str>) {
+    let dev = open_or_die(path, serial);
     print_device(&dev);
 
     if let Err(e) = dev.reset_device(0x00) {
@@ -259,48 +317,30 @@ fn cmd_reset(serial: Option<&str>) {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-
-    // Extract --serial option before dispatching commands
-    let mut serial_filter: Option<String> = None;
-    let mut positional = Vec::new();
-    let mut i = 1;
-    while i < args.len() {
-        if args[i] == "--serial" {
-            i += 1;
-            if i >= args.len() {
-                eprintln!("--serial requires a value");
-                std::process::exit(1);
+    let cli = Cli::parse();
+    let device = cli.device.as_deref();
+    match cli.command {
+        Command::Device { action } => match action {
+            DeviceAction::List => cmd_device_list(),
+            DeviceAction::Shell { serial } => {
+                cmd_device_shell(device, serial.as_deref())
             }
-            serial_filter = Some(args[i].clone());
-        } else {
-            positional.push(args[i].clone());
-        }
-        i += 1;
-    }
-
-    if positional.is_empty() {
-        usage(&args[0]);
-    }
-
-    let serial = serial_filter.as_deref();
-
-    match positional[0].as_str() {
-        "device" => match positional.get(1).map(|s| s.as_str()) {
-            Some("list") => cmd_device_list(),
-            Some("shell") => cmd_device_shell(serial),
-            _ => usage(&args[0]),
         },
-        "firmware" => {
-            if positional.get(1).map(|s| s.as_str()) != Some("info") {
-                usage(&args[0]);
-            }
-            cmd_firmware_info(&positional[2..]);
-        }
-        "flash" => cmd_flash(&positional[1..], serial),
-        "read" => cmd_read(&positional[1..], serial),
-        "erase" => cmd_erase(&positional[1..], serial),
-        "reset" => cmd_reset(serial),
-        _ => usage(&args[0]),
+        Command::Firmware { action } => match action {
+            FirmwareAction::Info { file } => cmd_firmware_info(&file),
+        },
+        Command::Flash { file } => cmd_flash(&file, device),
+        Command::Read {
+            serial,
+            sector,
+            count,
+            outfile,
+        } => cmd_read(sector, count, &outfile, device, serial.as_deref()),
+        Command::Erase {
+            serial,
+            sector,
+            count,
+        } => cmd_erase(sector, count, device, serial.as_deref()),
+        Command::Reset { serial } => cmd_reset(device, serial.as_deref()),
     }
 }

@@ -1,3 +1,4 @@
+mod adb;
 mod crc16;
 mod firmware;
 mod flash;
@@ -12,6 +13,7 @@ fn usage(prog: &str) -> ! {
     eprintln!();
     eprintln!("Commands:");
     eprintln!("  device list              List connected Rockchip devices");
+    eprintln!("  device shell             Open interactive ADB shell");
     eprintln!("  firmware info <file>     Show firmware image contents");
     eprintln!("  flash <firmware_file>    Flash firmware to device");
     eprintln!("  read <sector> <count> <outfile>  Read sectors from flash");
@@ -112,6 +114,21 @@ fn print_device(dev: &usb_protocol::DeviceCtx) {
         dev.chip_name, dev.pid, mode
     );
     println!("Endpoint IN: 0x{:02x}, OUT: 0x{:02x}", dev.epin, dev.epout);
+}
+
+fn cmd_device_shell(serial: Option<&str>) {
+    let conn = match adb::AdbConn::open(serial) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(e) = conn.run_shell() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
 }
 
 fn cmd_flash(args: &[String], serial: Option<&str>) {
@@ -269,12 +286,11 @@ fn main() {
     let serial = serial_filter.as_deref();
 
     match positional[0].as_str() {
-        "device" => {
-            if positional.get(1).map(|s| s.as_str()) != Some("list") {
-                usage(&args[0]);
-            }
-            cmd_device_list();
-        }
+        "device" => match positional.get(1).map(|s| s.as_str()) {
+            Some("list") => cmd_device_list(),
+            Some("shell") => cmd_device_shell(serial),
+            _ => usage(&args[0]),
+        },
         "firmware" => {
             if positional.get(1).map(|s| s.as_str()) != Some("info") {
                 usage(&args[0]);

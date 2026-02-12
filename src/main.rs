@@ -103,6 +103,16 @@ fn cmd_flash(args: &[String]) {
         dev.chip_name, dev.pid, mode
     );
     println!("Endpoint IN: 0x{:02x}, OUT: 0x{:02x}", dev.epin, dev.epout);
+
+    if dev.maskrom {
+        eprintln!("Device is in maskrom mode. Maskrom boot upload not yet implemented.");
+        std::process::exit(1);
+    }
+
+    if let Err(e) = flash::upgrade_firmware(&dev, &fw) {
+        eprintln!("Flash failed: {e}");
+        std::process::exit(1);
+    }
 }
 
 fn main() {

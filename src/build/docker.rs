@@ -343,13 +343,34 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
         .map_err(|e| Error::Build(format!("Failed to read directory {}: {e}", src.display())))?
     {
         let entry = entry.map_err(|e| Error::Build(format!("Failed to read directory entry: {e}")))?;
+        let entry_path = entry.path();
+        let target_path = dst.join(entry.file_name());
+
+        // Handle symlinks by copying the link itself, not following it
+        if entry_path.is_symlink() {
+            let link_target = fs::read_link(&entry_path)
+                .map_err(|e| Error::Build(format!("Failed to read symlink {}: {e}", entry_path.display())))?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(link_target, &target_path)
+                .map_err(|e| Error::Build(format!("Failed to create symlink {}: {e}", target_path.display())))?;
+            #[cfg(not(unix))]
+            {
+                // On non-Unix, copy the target file instead of creating a symlink
+                if link_target.is_file() {
+                    fs::copy(&link_target, &target_path)
+                        .map_err(|e| Error::Build(format!("Failed to copy symlink target: {e}")))?;
+                }
+            }
+            continue;
+        }
+
         let ty = entry.file_type()
             .map_err(|e| Error::Build(format!("Failed to get file type: {e}")))?;
 
         if ty.is_dir() {
-            copy_dir_all(&entry.path(), &dst.join(entry.file_name()))?;
+            copy_dir_all(&entry_path, &target_path)?;
         } else {
-            fs::copy(entry.path(), dst.join(entry.file_name()))
+            fs::copy(&entry_path, &target_path)
                 .map_err(|e| Error::Build(format!("Failed to copy file: {e}")))?;
         }
     }

@@ -145,6 +145,7 @@ pub fn build_rkfw(
     boot_data: &[u8],
     chip_type: u32,
     version: u32,
+    timestamp: Option<jiff::Zoned>,
 ) -> Result<Vec<u8>> {
     // Validate inputs
     if rkaf_data.len() < 4 || &rkaf_data[0..4] != b"RKAF" {
@@ -170,8 +171,8 @@ pub fn build_rkfw(
     // merge_ver (0x0A: u32 LE) - set to 1
     buf[0x0A..0x0E].copy_from_slice(&1u32.to_le_bytes());
 
-    // date/time fields (0x0E..0x15) - current time
-    let now = jiff::Zoned::now();
+    // date/time fields (0x0E..0x15) - use provided timestamp or current time
+    let now = timestamp.unwrap_or_else(jiff::Zoned::now);
     buf[0x0E..0x10].copy_from_slice(&(now.year() as u16).to_le_bytes());
     buf[0x10] = now.month() as u8;
     buf[0x11] = now.day() as u8;
@@ -298,7 +299,7 @@ pub fn build_firmware_from_package(
         let boot_data = fs::read(&boot_path)
             .map_err(|e| Error::Build(format!("Failed to read boot loader: {e}")))?;
 
-        build_rkfw(&rkaf_data, &boot_data, chip_type, 1)
+        build_rkfw(&rkaf_data, &boot_data, chip_type, 1, None)
     } else {
         Ok(rkaf_data)
     }
@@ -387,7 +388,7 @@ mod tests {
         };
 
         let boot_data = b"FAKE_BOOT_LOADER";
-        let rkfw = build_rkfw(&rkaf, boot_data, 0x36, 1).expect("unwrap");
+        let rkfw = build_rkfw(&rkaf, boot_data, 0x36, 1, None).expect("required for test");
 
         // Verify RKFW header
         assert_eq!(&rkfw[0..4], b"RKFW");

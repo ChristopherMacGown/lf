@@ -56,7 +56,10 @@ fn generate_alpine_dockerfile(
 
     // Copy and run setup scripts
     for (i, script) in scripts.iter().enumerate() {
-        let script_name = script.file_name().unwrap().to_string_lossy();
+        let Some(script_name) = script.file_name() else {
+            continue; // Skip scripts without filenames
+        };
+        let script_name = script_name.to_string_lossy();
         dockerfile.push_str(&format!(
             "\n# Run setup script {script_name}\nCOPY scripts/{script_name} /tmp/setup{i}.sh\n\
              RUN chmod +x /tmp/setup{i}.sh && /tmp/setup{i}.sh && rm /tmp/setup{i}.sh\n"
@@ -145,7 +148,10 @@ fn generate_ubuntu_dockerfile(
 
     // Copy and run setup scripts
     for (i, script) in scripts.iter().enumerate() {
-        let script_name = script.file_name().unwrap().to_string_lossy();
+        let Some(script_name) = script.file_name() else {
+            continue; // Skip scripts without filenames
+        };
+        let script_name = script_name.to_string_lossy();
         dockerfile.push_str(&format!(
             "\n# Run setup script {script_name}\nCOPY scripts/{script_name} /tmp/setup{i}.sh\n\
              RUN chmod +x /tmp/setup{i}.sh && /tmp/setup{i}.sh && rm /tmp/setup{i}.sh\n"
@@ -228,9 +234,11 @@ pub fn build_rootfs_docker(
         .map_err(|e| format!("Failed to write Dockerfile: {e}"))?;
 
     // Copy overlay if present
-    if overlay_exists {
+    if let Some(ref overlay) = overlay_path
+        && overlay.exists()
+    {
         let dest_overlay = temp_dir.join("overlay");
-        copy_dir_all(overlay_path.as_ref().unwrap(), &dest_overlay)?;
+        copy_dir_all(overlay, &dest_overlay)?;
     }
 
     // Copy scripts
@@ -240,8 +248,9 @@ pub fn build_rootfs_docker(
             .map_err(|e| format!("Failed to create scripts directory: {e}"))?;
 
         for script_path in &scripts {
-            if script_path.exists() {
-                let script_name = script_path.file_name().unwrap();
+            if script_path.exists()
+                && let Some(script_name) = script_path.file_name()
+            {
                 fs::copy(script_path, scripts_dir.join(script_name))
                     .map_err(|e| format!("Failed to copy script {}: {e}", script_path.display()))?;
             }
@@ -348,6 +357,7 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

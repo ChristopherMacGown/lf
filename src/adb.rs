@@ -64,7 +64,7 @@ impl AdbMsg {
         buf
     }
 
-    fn parse(buf: &[u8; 24]) -> Self {
+    const fn parse(buf: &[u8; 24]) -> Self {
         Self {
             command: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
             arg0: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
@@ -85,7 +85,7 @@ impl AdbMsg {
         Ok(())
     }
 
-    fn cmd_name(&self) -> &'static str {
+    const fn cmd_name(&self) -> &'static str {
         match self.command {
             A_CNXN => "CNXN",
             A_OPEN => "OPEN",
@@ -369,7 +369,7 @@ impl AdbConn {
                             break;
                         } else if &payload[..4] == b"FAIL" && payload.len() >= 8 {
                             let msg_len =
-                                u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+                                u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
                             let err = String::from_utf8_lossy(
                                 &payload[8..std::cmp::min(8 + msg_len, payload.len())],
                             );
@@ -626,6 +626,7 @@ fn terminal_restore(orig: libc::termios) {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -640,7 +641,7 @@ mod tests {
         assert_eq!(parsed.arg1, 4096);
         assert_eq!(parsed.data_length, 5);
         assert_eq!(parsed.magic, A_CNXN ^ 0xFFFFFFFF);
-        parsed.validate().unwrap();
+        parsed.validate().expect("CNXN message should pass validation");
     }
 
     #[test]

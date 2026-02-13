@@ -71,7 +71,7 @@ fn write_partition(
 
     // Wait for flash controller to finish background operations before reading back
     for attempt in 1..=30 {
-        if let Ok(true) = dev.test_unit_ready() { break }
+        if dev.test_unit_ready() == Ok(true) { break }
         if attempt == 30 {
             return Err(format!(
                 "Flash controller not ready after writing {}",
@@ -170,6 +170,7 @@ pub fn upgrade_firmware(dev: &DeviceCtx, fw: &Firmware) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

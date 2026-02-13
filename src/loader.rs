@@ -162,7 +162,7 @@ fn convert_chip_type(chip_name: &str) -> u32 {
 }
 
 /// Convert integer to BCD (binary-coded decimal)
-fn get_bcd(value: u32) -> u16 {
+const fn get_bcd(value: u32) -> u16 {
     let tens = (value / 10) % 10;
     let ones = value % 10;
     ((tens << 4) | ones) as u16
@@ -224,7 +224,7 @@ fn build_entry(
 }
 
 /// Align size to nearest multiple
-fn align_up(size: usize, alignment: usize) -> usize {
+const fn align_up(size: usize, alignment: usize) -> usize {
     size.div_ceil(alignment) * alignment
 }
 
@@ -443,6 +443,7 @@ pub fn build_download_bin(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

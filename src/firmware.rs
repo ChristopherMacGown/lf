@@ -158,6 +158,7 @@ fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware, String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -212,7 +213,7 @@ mod tests {
     fn parse_rkaf_basic() {
         let payload = vec![0xAA; 64];
         let data = make_rkaf("TestModel", "TestMfr", "boot", "/boot.img", 0x2000, &payload);
-        let fw = parse_firmware_data(data).unwrap();
+        let fw = parse_firmware_data(data).expect("unwrap");
 
         assert!(fw.rkfw_header.is_none());
         assert!(fw.boot_data().is_none());
@@ -229,7 +230,7 @@ mod tests {
     fn parse_rkaf_entry_data() {
         let payload = b"hello firmware data";
         let data = make_rkaf("M", "F", "rootfs", "/rootfs.img", 0x4000, payload);
-        let fw = parse_firmware_data(data).unwrap();
+        let fw = parse_firmware_data(data).expect("unwrap");
 
         let entry = &fw.entries[0];
         assert_eq!(fw.entry_data(entry), payload);
@@ -241,12 +242,12 @@ mod tests {
         let rkaf = make_rkaf("Model", "Mfr", "parameter", "/parameter", 0x0000, &payload);
         let boot = vec![0xCC; 128];
         let data = make_rkfw(&rkaf, &boot);
-        let fw = parse_firmware_data(data).unwrap();
+        let fw = parse_firmware_data(data).expect("unwrap");
 
-        let hdr = fw.rkfw_header.as_ref().unwrap();
+        let hdr = fw.rkfw_header.as_ref().expect("unwrap");
         assert_eq!(hdr.chip_type, 0x11);
         assert_eq!(hdr.boot_size, 128);
-        assert_eq!(fw.boot_data().unwrap(), boot.as_slice());
+        assert_eq!(fw.boot_data().expect("unwrap"), boot.as_slice());
         assert_eq!(fw.model, "Model");
         assert_eq!(fw.entries.len(), 1);
         assert_eq!(fw.entries[0].name, "parameter");
@@ -254,13 +255,13 @@ mod tests {
 
     #[test]
     fn error_file_too_small() {
-        let err = parse_firmware_data(vec![0; 3]).err().unwrap();
+        let err = parse_firmware_data(vec![0; 3]).err().expect("unwrap");
         assert!(err.contains("too small"), "got: {err}");
     }
 
     #[test]
     fn error_invalid_tag() {
-        let err = parse_firmware_data(vec![0; 100]).err().unwrap();
+        let err = parse_firmware_data(vec![0; 100]).err().expect("unwrap");
         assert!(err.contains("Invalid firmware"), "got: {err}");
     }
 
@@ -268,7 +269,7 @@ mod tests {
     fn error_truncated_rkaf_header() {
         let mut data = vec![0u8; 50];
         data[0..4].copy_from_slice(b"RKAF");
-        let err = parse_firmware_data(data).err().unwrap();
+        let err = parse_firmware_data(data).err().expect("unwrap");
         assert!(err.contains("truncated"), "got: {err}");
     }
 
@@ -277,7 +278,7 @@ mod tests {
         let mut data = vec![0u8; RKAF_HEADER_SIZE];
         data[0..4].copy_from_slice(b"RKAF");
         // entry_count = 0 at 0x88
-        let err = parse_firmware_data(data).err().unwrap();
+        let err = parse_firmware_data(data).err().expect("unwrap");
         assert!(err.contains("no partition"), "got: {err}");
     }
 
@@ -286,7 +287,7 @@ mod tests {
         let mut data = vec![0u8; RKAF_HEADER_SIZE];
         data[0..4].copy_from_slice(b"RKAF");
         data[0x88..0x8C].copy_from_slice(&100u32.to_le_bytes()); // 100 entries but no space
-        let err = parse_firmware_data(data).err().unwrap();
+        let err = parse_firmware_data(data).err().expect("unwrap");
         assert!(err.contains("extends past"), "got: {err}");
     }
 
@@ -296,7 +297,7 @@ mod tests {
         data[0..4].copy_from_slice(b"RKFW");
         data[0x19..0x1D].copy_from_slice(&(RKFW_HEADER_SIZE as u32).to_le_bytes());
         data[0x1D..0x21].copy_from_slice(&999999u32.to_le_bytes()); // boot_size way too big
-        let err = parse_firmware_data(data).err().unwrap();
+        let err = parse_firmware_data(data).err().expect("unwrap");
         assert!(err.contains("boot section extends"), "got: {err}");
     }
 

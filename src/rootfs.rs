@@ -10,7 +10,7 @@ const NAND_ERASE_BLOCK_SIZE: u32 = 131072; // 128 KB
 const NAND_LEB_SIZE: u32 = NAND_ERASE_BLOCK_SIZE - 2 * NAND_PAGE_SIZE; // 126976
 
 /// Get max LEB count for rootfs partition based on device
-fn get_rootfs_max_leb_count(profile: &DeviceProfile) -> u32 {
+const fn get_rootfs_max_leb_count(profile: &DeviceProfile) -> u32 {
     // From FIRMWARE_BUILD_SPEC Section 5.1
     match profile.soc {
         crate::devices::SocType::RV1106 => 1730, // ~209.5 MB
@@ -164,19 +164,20 @@ pub fn build_rootfs_img(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::devices;
 
     #[test]
     fn rootfs_max_leb_rv1106() {
-        let dev = devices::get_device("pico-pro-max").unwrap();
+        let dev = devices::get_device("pico-pro-max").expect("unwrap");
         assert_eq!(get_rootfs_max_leb_count(dev), 1730);
     }
 
     #[test]
     fn rootfs_max_leb_rv1103() {
-        let dev = devices::get_device("pico-mini").unwrap();
+        let dev = devices::get_device("pico-mini").expect("unwrap");
         assert_eq!(get_rootfs_max_leb_count(dev), 698);
     }
 

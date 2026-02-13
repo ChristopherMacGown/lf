@@ -19,7 +19,7 @@ impl Rc4 {
             j = j.wrapping_add(s[i]).wrapping_add(k[i]);
             s.swap(i, j as usize);
         }
-        Rc4 { s, i: 0, j: 0 }
+        Self { s, i: 0, j: 0 }
     }
 
     pub fn crypt(&mut self, buf: &mut [u8]) {
@@ -34,6 +34,7 @@ impl Rc4 {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

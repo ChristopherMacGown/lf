@@ -301,6 +301,7 @@ pub fn write_file(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -308,15 +309,15 @@ mod tests {
 
     #[test]
     fn parse_package_file_basic() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = TempDir::new().expect("create temp dir");
         let pkg_path = tmp.path().join("package-file");
-        let mut f = fs::File::create(&pkg_path).unwrap();
-        writeln!(f, "bootloader\tdownload.bin").unwrap();
-        writeln!(f, "parameter\tenv.img").unwrap();
-        writeln!(f, "boot\tboot.img").unwrap();
+        let mut f = fs::File::create(&pkg_path).expect("create package file");
+        writeln!(f, "bootloader\tdownload.bin").expect("write line");
+        writeln!(f, "parameter\tenv.img").expect("write line");
+        writeln!(f, "boot\tboot.img").expect("write line");
         drop(f);
 
-        let entries = parse_package_file(&pkg_path).unwrap();
+        let entries = parse_package_file(&pkg_path).expect("parse package file");
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].name, "bootloader");
         assert_eq!(entries[1].name, "parameter");
@@ -325,15 +326,15 @@ mod tests {
 
     #[test]
     fn build_rkaf_single_entry() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = TempDir::new().expect("create temp dir");
         let img_path = tmp.path().join("test.img");
-        fs::write(&img_path, b"test data").unwrap();
+        fs::write(&img_path, b"test data").expect("write test file");
 
         let entries = vec![
             ("boot".to_string(), PathBuf::from("test.img"), 0x1000u32),
         ];
 
-        let rkaf = build_rkaf("TestModel", "TestMfr", &entries, tmp.path()).unwrap();
+        let rkaf = build_rkaf("TestModel", "TestMfr", &entries, tmp.path()).expect("build RKAF");
 
         // Verify structure
         assert_eq!(&rkaf[0..4], b"RKAF");
@@ -368,14 +369,14 @@ mod tests {
     #[test]
     fn build_rkfw_wrapping() {
         let rkaf = {
-            let tmp = TempDir::new().unwrap();
+            let tmp = TempDir::new().expect("unwrap");
             let img = tmp.path().join("test.img");
-            fs::write(&img, b"data").unwrap();
-            build_rkaf("M", "F", &[("p".into(), "test.img".into(), 0)], tmp.path()).unwrap()
+            fs::write(&img, b"data").expect("unwrap");
+            build_rkaf("M", "F", &[("p".into(), "test.img".into(), 0)], tmp.path()).expect("unwrap")
         };
 
         let boot_data = b"FAKE_BOOT_LOADER";
-        let rkfw = build_rkfw(&rkaf, boot_data, 0x36, 1).unwrap();
+        let rkfw = build_rkfw(&rkaf, boot_data, 0x36, 1).expect("unwrap");
 
         // Verify RKFW header
         assert_eq!(&rkfw[0..4], b"RKFW");

@@ -140,13 +140,14 @@ pub fn build_env_img(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::devices;
 
     #[test]
     fn generate_env_rv1106_nand() {
-        let dev = devices::get_device("pico-pro-max").unwrap();
+        let dev = devices::get_device("pico-pro-max").expect("unwrap");
         let env = generate_env_txt(dev, &[]);
 
         assert!(env.contains("bootdelay=0"));
@@ -159,7 +160,7 @@ mod tests {
 
     #[test]
     fn generate_env_rv1103_nand() {
-        let dev = devices::get_device("pico-mini").unwrap();
+        let dev = devices::get_device("pico-mini").expect("unwrap");
         let env = generate_env_txt(dev, &[]);
 
         assert!(env.contains("mtdparts=spi-nand0:"));
@@ -168,7 +169,7 @@ mod tests {
 
     #[test]
     fn generate_env_sdcard() {
-        let dev = devices::get_device("pico-pi").unwrap();
+        let dev = devices::get_device("pico-pi").expect("unwrap");
         let env = generate_env_txt(dev, &[]);
 
         assert!(env.contains("blkdevparts=mmcblk1:"));
@@ -180,7 +181,7 @@ mod tests {
 
     #[test]
     fn generate_env_extra_vars() {
-        let dev = devices::get_device("pico-pro-max").unwrap();
+        let dev = devices::get_device("pico-pro-max").expect("unwrap");
         let extra = vec![
             ("custom_var".to_string(), "value123".to_string()),
             ("another".to_string(), "test".to_string()),

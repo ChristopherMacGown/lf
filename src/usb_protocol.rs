@@ -209,7 +209,11 @@ impl DeviceCtx {
         if csw_buf.len() < 13 {
             return Err(format!("Short CSW: got {} bytes, expected 13", csw_buf.len()));
         }
-        parse_csw(csw_buf[..13].try_into().unwrap(), tag)
+        let csw_array: [u8; 13] = [
+            csw_buf[0], csw_buf[1], csw_buf[2], csw_buf[3], csw_buf[4], csw_buf[5],
+            csw_buf[6], csw_buf[7], csw_buf[8], csw_buf[9], csw_buf[10], csw_buf[11], csw_buf[12],
+        ];
+        parse_csw(&csw_array, tag)
     }
 
     /// Send CBW, receive CSW. No data phase.
@@ -445,12 +449,12 @@ impl DeviceCtx {
 
         let entry_471_count = boot_data[25] as usize;
         let entry_471_offset =
-            u32::from_le_bytes(boot_data[26..30].try_into().unwrap()) as usize;
+            u32::from_le_bytes([boot_data[26], boot_data[27], boot_data[28], boot_data[29]]) as usize;
         let entry_471_size = boot_data[30] as usize;
 
         let entry_472_count = boot_data[31] as usize;
         let entry_472_offset =
-            u32::from_le_bytes(boot_data[32..36].try_into().unwrap()) as usize;
+            u32::from_le_bytes([boot_data[32], boot_data[33], boot_data[34], boot_data[35]]) as usize;
         let entry_472_size = boot_data[36] as usize;
 
         eprintln!(
@@ -490,14 +494,24 @@ impl DeviceCtx {
             ));
         }
 
-        let data_offset =
-            u32::from_le_bytes(boot_data[entry_off + 45..entry_off + 49].try_into().unwrap())
-                as usize;
-        let data_size =
-            u32::from_le_bytes(boot_data[entry_off + 49..entry_off + 53].try_into().unwrap())
-                as usize;
-        let data_delay =
-            u32::from_le_bytes(boot_data[entry_off + 53..entry_off + 57].try_into().unwrap());
+        let data_offset = u32::from_le_bytes([
+            boot_data[entry_off + 45],
+            boot_data[entry_off + 46],
+            boot_data[entry_off + 47],
+            boot_data[entry_off + 48],
+        ]) as usize;
+        let data_size = u32::from_le_bytes([
+            boot_data[entry_off + 49],
+            boot_data[entry_off + 50],
+            boot_data[entry_off + 51],
+            boot_data[entry_off + 52],
+        ]) as usize;
+        let data_delay = u32::from_le_bytes([
+            boot_data[entry_off + 53],
+            boot_data[entry_off + 54],
+            boot_data[entry_off + 55],
+            boot_data[entry_off + 56],
+        ]);
 
         if data_size == 0 {
             return Ok(());
@@ -804,6 +818,7 @@ pub fn wait_for_device(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -847,7 +862,7 @@ mod tests {
         buf[0..4].copy_from_slice(&CSW_SIGNATURE.to_be_bytes());
         buf[4..8].copy_from_slice(&0xAABBCCDDu32.to_be_bytes());
         buf[0x0C] = 0; // status OK
-        assert_eq!(parse_csw(&buf, 0xAABBCCDD).unwrap(), 0);
+        assert_eq!(parse_csw(&buf, 0xAABBCCDD).expect("unwrap"), 0);
     }
 
     #[test]
@@ -856,7 +871,7 @@ mod tests {
         buf[0..4].copy_from_slice(&CSW_SIGNATURE.to_be_bytes());
         buf[4..8].copy_from_slice(&42u32.to_be_bytes());
         buf[0x0C] = 1; // status error
-        assert_eq!(parse_csw(&buf, 42).unwrap(), 1);
+        assert_eq!(parse_csw(&buf, 42).expect("unwrap"), 1);
     }
 
     #[test]
@@ -864,7 +879,7 @@ mod tests {
         let mut buf = [0u8; 13];
         buf[0..4].copy_from_slice(&0x00000000u32.to_be_bytes());
         buf[4..8].copy_from_slice(&1u32.to_be_bytes());
-        let err = parse_csw(&buf, 1).err().unwrap();
+        let err = parse_csw(&buf, 1).unwrap_err();
         assert!(err.contains("bad CSW signature"), "got: {err}");
     }
 
@@ -873,7 +888,7 @@ mod tests {
         let mut buf = [0u8; 13];
         buf[0..4].copy_from_slice(&CSW_SIGNATURE.to_be_bytes());
         buf[4..8].copy_from_slice(&99u32.to_be_bytes());
-        let err = parse_csw(&buf, 100).err().unwrap();
+        let err = parse_csw(&buf, 100).unwrap_err();
         assert!(err.contains("tag mismatch"), "got: {err}");
     }
 

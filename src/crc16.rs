@@ -45,6 +45,7 @@ pub fn crc16(data: &[u8]) -> u16 {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

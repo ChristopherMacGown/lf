@@ -252,6 +252,7 @@ pub fn init_project_structure(root: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -267,15 +268,15 @@ rkbin = "~/rkbin"
 
 [build]
 "#;
-        let config: ProjectConfig = facet_toml::from_str(toml).unwrap();
+        let config: ProjectConfig = facet_toml::from_str(toml).expect("unwrap");
         assert_eq!(config.project.name, "test");
-        assert_eq!(config.project.device.unwrap(), "pico-pro-max");
+        assert_eq!(config.project.device.expect("unwrap"), "pico-pro-max");
     }
 
     #[test]
     fn parse_full_config() {
         let toml = generate_default_config("my-fw", "pico-pro-max");
-        let config: ProjectConfig = facet_toml::from_str(&toml).unwrap();
+        let config: ProjectConfig = facet_toml::from_str(&toml).expect("unwrap");
         assert_eq!(config.project.name, "my-fw");
         assert_eq!(config.rootfs.len(), 2);
         assert!(config.rootfs.contains_key("alpine-minimal"));

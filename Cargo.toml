@@ -24,15 +24,23 @@ tempfile = "3"
 [lints.clippy]
 # Pedantic lints
 pedantic = { level = "warn", priority = -1 }
-# Allow some pedantic lints that are too noisy or not applicable
-must_use_candidate = "allow"
-missing_errors_doc = "allow"
-missing_panics_doc = "allow"
-module_name_repetitions = "allow"
-# Deny some important lints
-unwrap_used = "warn"
-expect_used = "warn"
-# Performance
+nursery = { level = "warn", priority = -1 }
+style = { level = "deny", priority = -1 }
+
+rust_2018_idioms = "deny"
+expect_used = "deny"
+unwrap_used = "deny"
 large_stack_arrays = "warn"
-# Style
-map_unwrap_or = "warn"
+
+# # Allow some pedantic lints that are too noisy or not applicable
+# must_use_candidate = "allow"
+# missing_errors_doc = "deny"
+# missing_panics_doc = "deny"
+# module_name_repetitions = "deny"
+# # Deny some important lints
+# unwrap_used = "deny"
+# expect_used = "deny"
+# # Performance
+# large_stack_arrays = "warn"
+# # Style
+# map_unwrap_or = "warn"

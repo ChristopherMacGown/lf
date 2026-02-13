@@ -251,13 +251,14 @@ pub fn partition_map(profile: &DeviceProfile) -> HashMap<String, u32> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
     #[test]
     fn all_devices_loadable() {
         for name in list_devices() {
-            let dev = get_device(name).unwrap();
+            let dev = get_device(name).expect("unwrap");
             assert_eq!(dev.name, name);
         }
     }
@@ -269,7 +270,7 @@ mod tests {
 
     #[test]
     fn rv1106_nand_partitions() {
-        let dev = get_device("pico-pro-max").unwrap();
+        let dev = get_device("pico-pro-max").expect("unwrap");
         assert_eq!(dev.soc, SocType::RV1106);
         assert_eq!(dev.boot_medium, BootMedium::SpiNand);
         assert_eq!(dev.flash_mb, Some(256));
@@ -281,7 +282,7 @@ mod tests {
 
     #[test]
     fn rv1103_nand_partitions() {
-        let dev = get_device("pico-mini").unwrap();
+        let dev = get_device("pico-mini").expect("unwrap");
         assert_eq!(dev.soc, SocType::RV1103);
         assert_eq!(dev.boot_medium, BootMedium::SpiNand);
         assert_eq!(dev.flash_mb, Some(128));
@@ -292,7 +293,7 @@ mod tests {
 
     #[test]
     fn sdcard_partitions() {
-        let dev = get_device("pico-pi").unwrap();
+        let dev = get_device("pico-pi").expect("unwrap");
         assert_eq!(dev.boot_medium, BootMedium::SdCard);
         assert_eq!(dev.flash_mb, None);
     }

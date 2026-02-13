@@ -1,7 +1,5 @@
 //! Luckfox flash tool - CLI application
 
-#![allow(clippy::expect_used)] // CLI code uses expect() with descriptive messages
-
 mod adb;
 mod build;
 mod crc16;
@@ -389,7 +387,10 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
         };
 
         let target_build_dir = build_dir.join(&target.device);
-        std::fs::create_dir_all(&target_build_dir).expect("unwrap");
+        if let Err(e) = std::fs::create_dir_all(&target_build_dir) {
+            eprintln!("Failed to create build directory: {e}");
+            std::process::exit(1);
+        }
 
         // Build rootfs
         println!("\n[1/2] Building rootfs ({})...", rootfs_config.rootfs_type);
@@ -987,8 +988,8 @@ fn dispatch(matches: &ArgMatches) {
 
     match matches.subcommand() {
         Some(("init", sub)) => {
-            let name = sub.get_one::<String>("name").expect("unwrap");
-            let device_profile = sub.get_one::<String>("device-profile").expect("unwrap");
+            let name = sub.get_one::<String>("name").expect("required by clap");
+            let device_profile = sub.get_one::<String>("device-profile").expect("required by clap");
             cmd_init(name, device_profile);
         }
         Some(("device", sub)) => match sub.subcommand() {
@@ -1002,7 +1003,7 @@ fn dispatch(matches: &ArgMatches) {
                 match sub.subcommand() {
                     Some(("read", _)) => cmd_serial_read(device, serial),
                     Some(("write", sub)) => {
-                        let value = sub.get_one::<String>("value").expect("unwrap");
+                        let value = sub.get_one::<String>("value").expect("required by clap");
                         cmd_serial_write(value, device, serial);
                     }
                     _ => unreachable!(),
@@ -1012,7 +1013,7 @@ fn dispatch(matches: &ArgMatches) {
         },
         Some(("firmware", sub)) => match sub.subcommand() {
             Some(("info", sub)) => {
-                let file = sub.get_one::<String>("file").expect("unwrap");
+                let file = sub.get_one::<String>("file").expect("required by clap");
                 cmd_firmware_info(file);
             }
             _ => unreachable!(),
@@ -1023,12 +1024,12 @@ fn dispatch(matches: &ArgMatches) {
                 // Handle subcommands
                 match sub.subcommand() {
                     Some(("pack", sub)) => {
-                let package_file = sub.get_one::<String>("package-file").expect("unwrap");
-                let base_dir = sub.get_one::<String>("base-dir").expect("unwrap");
-                let output = sub.get_one::<String>("output").expect("unwrap");
+                let package_file = sub.get_one::<String>("package-file").expect("required by clap");
+                let base_dir = sub.get_one::<String>("base-dir").expect("required by clap");
+                let output = sub.get_one::<String>("output").expect("required by clap");
                 let device_profile = sub.get_one::<String>("device-profile").map(std::string::String::as_str);
                 let model = sub.get_one::<String>("model").map(std::string::String::as_str);
-                let manufacturer = sub.get_one::<String>("manufacturer").expect("unwrap");
+                let manufacturer = sub.get_one::<String>("manufacturer").expect("required by clap");
                 let chip_type = sub.get_one::<u32>("chip-type").copied();
                 cmd_build_pack(
                     package_file,
@@ -1041,14 +1042,14 @@ fn dispatch(matches: &ArgMatches) {
                 );
             }
             Some(("loader", sub)) => {
-                let rkboot_ini = sub.get_one::<String>("rkboot-ini").expect("unwrap");
-                let rkbin_base = sub.get_one::<String>("rkbin-base").expect("unwrap");
-                let output = sub.get_one::<String>("output").expect("unwrap");
+                let rkboot_ini = sub.get_one::<String>("rkboot-ini").expect("required by clap");
+                let rkbin_base = sub.get_one::<String>("rkbin-base").expect("required by clap");
+                let output = sub.get_one::<String>("output").expect("required by clap");
                 cmd_build_loader(rkboot_ini, rkbin_base, output);
             }
             Some(("env", sub)) => {
-                let device_name = sub.get_one::<String>("device").expect("unwrap");
-                let output = sub.get_one::<String>("output").expect("unwrap");
+                let device_name = sub.get_one::<String>("device").expect("required by clap");
+                let output = sub.get_one::<String>("output").expect("required by clap");
                 let extra_vars: Vec<String> = sub
                     .get_many::<String>("var")
                     .unwrap_or_default().cloned()
@@ -1056,9 +1057,9 @@ fn dispatch(matches: &ArgMatches) {
                 cmd_build_env(device_name, output, &extra_vars);
             }
             Some(("rootfs", sub)) => {
-                let source = sub.get_one::<String>("source").expect("unwrap");
-                let device_name = sub.get_one::<String>("device").expect("unwrap");
-                let output = sub.get_one::<String>("output").expect("unwrap");
+                let source = sub.get_one::<String>("source").expect("required by clap");
+                let device_name = sub.get_one::<String>("device").expect("required by clap");
+                let output = sub.get_one::<String>("output").expect("required by clap");
                 cmd_build_rootfs(source, device_name, output);
             }
                     Some(("list-devices", _)) => cmd_build_list_devices(),
@@ -1072,20 +1073,20 @@ fn dispatch(matches: &ArgMatches) {
             }
         }
         Some(("flash", sub)) => {
-            let file = sub.get_one::<String>("file").expect("unwrap");
+            let file = sub.get_one::<String>("file").expect("required by clap");
             cmd_flash(file, device);
         }
         Some(("read", sub)) => {
             let serial = sub.get_one::<String>("serial").map(std::string::String::as_str);
-            let sector = *sub.get_one::<u32>("sector").expect("unwrap");
-            let count = *sub.get_one::<u32>("count").expect("unwrap");
-            let outfile = sub.get_one::<String>("outfile").expect("unwrap");
+            let sector = *sub.get_one::<u32>("sector").expect("required by clap");
+            let count = *sub.get_one::<u32>("count").expect("required by clap");
+            let outfile = sub.get_one::<String>("outfile").expect("required by clap");
             cmd_read(sector, count, outfile, device, serial);
         }
         Some(("erase", sub)) => {
             let serial = sub.get_one::<String>("serial").map(std::string::String::as_str);
-            let sector = *sub.get_one::<u32>("sector").expect("unwrap");
-            let count = *sub.get_one::<u32>("count").expect("unwrap");
+            let sector = *sub.get_one::<u32>("sector").expect("required by clap");
+            let count = *sub.get_one::<u32>("count").expect("required by clap");
             cmd_erase(sector, count, device, serial);
         }
         Some(("reset", sub)) => {

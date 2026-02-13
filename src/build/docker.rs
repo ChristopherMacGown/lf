@@ -16,7 +16,7 @@ fn generate_alpine_dockerfile(
     let arch = config.arch.as_deref().unwrap_or("armv7");
 
     // Map arch to Alpine arch names
-    let alpine_arch = match arch {
+    let _alpine_arch = match arch {
         "armv7" | "armhf" | "arm" => "armv7",
         _ => arch,
     };
@@ -107,7 +107,7 @@ fn generate_ubuntu_dockerfile(
     scripts: &[PathBuf],
 ) -> String {
     let version = config.version.as_deref().unwrap_or("22.04");
-    let arch = config.arch.as_deref().unwrap_or("armhf");
+    let _arch = config.arch.as_deref().unwrap_or("armhf");
 
     let mut dockerfile = format!(
         "FROM ubuntu:{version}\n\n\

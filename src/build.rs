@@ -64,7 +64,7 @@ pub fn build_rkaf(
     let mut data_offsets = Vec::new();
     let mut current_offset = data_start;
 
-    for (name, path, _) in entries {
+    for (_name, path, _) in entries {
         let full_path = base_dir.join(path);
         let data = fs::read(&full_path)
             .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
@@ -235,7 +235,7 @@ pub fn build_firmware_from_package(
 
     for entry in &entries {
         match entry.name.as_str() {
-            "package-file" => continue, // Skip self-reference
+            "package-file" => {} // Skip self-reference
             "bootloader" => boot_entry = Some(entry),
             "parameter" => parameter_entry = Some(entry),
             _ => partition_entries.push(entry),

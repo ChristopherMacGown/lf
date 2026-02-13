@@ -404,7 +404,7 @@ pub fn build_download_bin(
 
     // Build CODE471 entries
     #[allow(clippy::cast_possible_truncation)] // Safe: loader image offsets and sizes are < 1MB
-    for (i, ((data, _), (offset, size, delay))) in
+    for (i, ((data, _), (offset, _size, delay))) in
         code471_data.iter().zip(code471_aligned.iter()).enumerate()
     {
         let name = entry_name_from_path(&config.code471_entries[i].path);
@@ -415,7 +415,7 @@ pub fn build_download_bin(
 
     // Build CODE472 entries
     #[allow(clippy::cast_possible_truncation)] // Safe: loader image offsets and sizes are < 1MB
-    for (i, ((data, _), (offset, size, delay))) in
+    for (i, ((data, _), (offset, _size, delay))) in
         code472_data.iter().zip(code472_aligned.iter()).enumerate()
     {
         let name = entry_name_from_path(&config.code472_entries[i].path);
@@ -426,7 +426,7 @@ pub fn build_download_bin(
 
     // Build LOADER entries
     #[allow(clippy::cast_possible_truncation)] // Safe: loader image offsets and sizes are < 1MB
-    for (i, ((data, _), (offset, size, delay))) in
+    for (i, ((data, _), (offset, _size, delay))) in
         loader_data.iter().zip(loader_aligned.iter()).enumerate()
     {
         let name = entry_name_from_path(&config.loader_entries[i].path);

@@ -1,6 +1,11 @@
 //! Luckfox flash tool - CLI application
 
 #![allow(clippy::expect_used)] // CLI code uses expect() with descriptive messages
+#![allow(clippy::manual_let_else)] // if-let-else patterns are often clearer for error handling
+#![allow(clippy::option_if_let_else)] // if-let-else is often more readable than map_or_else
+#![allow(clippy::format_push_string)] // format!() with push_str is clear and intentional
+#![allow(clippy::uninlined_format_args)] // Named format args can reduce readability
+#![allow(clippy::too_many_lines)] // CLI dispatch functions naturally grow large
 
 mod adb;
 mod build;
@@ -209,11 +214,11 @@ fn cmd_build_list_devices() {
         let flash_str = device
             .flash_mb.map_or_else(|| "SD Card".to_string(), |mb| format!("{mb} MB"));
         println!(
-            "  {:16} - {:?} {:?}, {} RAM, {} flash, {}",
+            "  {:16} - {:?} {:?}, {} MB RAM, {} flash, {}",
             device.name,
             device.soc,
             device.boot_medium,
-            format!("{} MB", device.ram_mb),
+            device.ram_mb,
             flash_str,
             device.dts
         );
@@ -261,7 +266,7 @@ fn cmd_build_loader(rkboot_ini: &str, rkbin_base: &str, output: &str) {
 fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String]) {
     let output_path = Path::new(output);
 
-    let device = if let Some(d) = devices::get_device(device_name) { d } else {
+    let Some(device) = devices::get_device(device_name) else {
         eprintln!("Unknown device: {device_name}");
         eprintln!("Available devices:");
         for d in devices::list_devices() {
@@ -483,7 +488,7 @@ fn cmd_build_rootfs(source: &str, device_name: &str, output: &str) {
     let source_path = Path::new(source);
     let output_path = Path::new(output);
 
-    let device = if let Some(d) = devices::get_device(device_name) { d } else {
+    let Some(device) = devices::get_device(device_name) else {
         eprintln!("Unknown device: {device_name}");
         eprintln!("Available devices:");
         for d in devices::list_devices() {
@@ -551,7 +556,7 @@ fn cmd_flash(file: &str, path: Option<&str>) {
     print_device(&dev);
 
     let dev = if dev.maskrom {
-        let boot_data = if let Some(d) = fw.boot_data() { d } else {
+        let Some(boot_data) = fw.boot_data() else {
             eprintln!("Device in maskrom mode but firmware has no boot section");
             std::process::exit(1);
         };

@@ -279,7 +279,7 @@ impl AdbConn {
                 // Drain any remaining stale messages with a short timeout
                 loop {
                     match self.recv_msg(Duration::from_millis(50)) {
-                        Ok((msg, _)) if msg.command != A_CNXN => continue,
+                        Ok((msg, _)) if msg.command != A_CNXN => {}
                         _ => break,
                     }
                 }
@@ -312,7 +312,7 @@ impl AdbConn {
                 A_CLSE if resp.arg1 == local_id => {
                     return Err(Error::Protocol(format!("Device closed stream '{dest}' immediately")));
                 }
-                _ => continue,
+                _ => {}
             }
         }
     }
@@ -450,9 +450,8 @@ impl AdbConn {
                     let okay = AdbMsg::new(A_OKAY, local_id, remote_id, &[]);
                     self.send_msg(&okay, &[])?;
                 }
-                A_OKAY => {}
                 A_CLSE => break,
-                _ => {}
+                A_OKAY | _ => {}
             }
         }
 

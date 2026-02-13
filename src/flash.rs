@@ -10,7 +10,7 @@ fn print_progress(name: &str, written: u32, total: u32) {
     let pct = if total == 0 {
         100
     } else {
-        (written as u64 * 100 / total as u64) as u32
+        (u64::from(written) * 100 / u64::from(total)) as u32
     };
     let bar_width = 20;
     let filled = (pct as usize * bar_width / 100).min(bar_width);
@@ -35,11 +35,11 @@ fn write_partition(
 ) -> Result<(), String> {
     // Check partition fits on flash
     if entry.flash_offset != 0xFFFFFFFF {
-        let available = flash_info
+        let available = u64::from(flash_info
             .sector_total
-            .saturating_sub(entry.flash_offset) as u64
+            .saturating_sub(entry.flash_offset))
             * 512;
-        if entry.data_size as u64 > available {
+        if u64::from(entry.data_size) > available {
             return Err(format!(
                 "Partition {} too large for flash",
                 entry.name
@@ -47,7 +47,7 @@ fn write_partition(
         }
     }
 
-    let sector_count = ((entry.data_size as usize + 511) / 512) as u32;
+    let sector_count = (entry.data_size as usize).div_ceil(512) as u32;
 
     // Build sector-aligned buffer (zero-padded)
     let data = fw.entry_data(entry);
@@ -62,8 +62,8 @@ fn write_partition(
         let n = std::cmp::min(MAX_LBA_SECTORS, sector_count - written) as u16;
         let byte_len = n as usize * 512;
         dev.write_lba_raw(addr, n, &buf[offset..offset + byte_len])?;
-        written += n as u32;
-        addr += n as u32;
+        written += u32::from(n);
+        addr += u32::from(n);
         offset += byte_len;
         print_progress(&entry.name, written, sector_count);
     }
@@ -71,18 +71,14 @@ fn write_partition(
 
     // Wait for flash controller to finish background operations before reading back
     for attempt in 1..=30 {
-        match dev.test_unit_ready() {
-            Ok(true) => break,
-            _ => {
-                if attempt == 30 {
-                    return Err(format!(
-                        "Flash controller not ready after writing {}",
-                        entry.name
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
+        if let Ok(true) = dev.test_unit_ready() { break }
+        if attempt == 30 {
+            return Err(format!(
+                "Flash controller not ready after writing {}",
+                entry.name
+            ));
         }
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
     // Verify: read back and compare
@@ -147,7 +143,7 @@ pub fn upgrade_firmware(dev: &DeviceCtx, fw: &Firmware) -> Result<(), String> {
         flash_info.sector_total,
         flash_info.sector_total / 2048
     );
-    println!("Capabilities: 0x{:04x}", cap_u16);
+    println!("Capabilities: 0x{cap_u16:04x}");
 
     // Write "parameter" (or "env") partition first
     for entry in &fw.entries {

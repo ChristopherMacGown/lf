@@ -158,22 +158,22 @@ fn cmd_build_pack(
         .or_else(|| device_profile.map(|d| d.name))
         .unwrap_or("Luckfox");
 
-    let chip_type = chip_type_opt.unwrap_or_else(|| {
+    let chip_type = chip_type_opt.unwrap_or({
         // Both RV1103 and RV1106 use chip code 0x36 (RK1106) for rkImageMaker
         0x36
     });
 
     let partition_offsets = device_profile.map(devices::partition_map);
 
-    println!("Building firmware from {}", package_file);
-    println!("  Base directory: {}", base_dir);
-    if let Some(ref dev) = device_profile {
+    println!("Building firmware from {package_file}");
+    println!("  Base directory: {base_dir}");
+    if let Some(dev) = device_profile {
         println!("  Device: {} ({:?}, {:?})", dev.name, dev.soc, dev.boot_medium);
-        println!("  Flash: {} MB", dev.flash_mb.map(|m| m.to_string()).unwrap_or_else(|| "SD Card".to_string()));
+        println!("  Flash: {} MB", dev.flash_mb.map_or_else(|| "SD Card".to_string(), |m| m.to_string()));
     }
-    println!("  Model: {}", model);
-    println!("  Manufacturer: {}", manufacturer);
-    println!("  Chip type: 0x{:02x}", chip_type);
+    println!("  Model: {model}");
+    println!("  Manufacturer: {manufacturer}");
+    println!("  Chip type: 0x{chip_type:02x}");
 
     let fw_data = match build::build_firmware_from_package(
         package_path,
@@ -202,9 +202,7 @@ fn cmd_build_list_devices() {
     println!("Available device profiles:");
     for device in devices::DEVICES {
         let flash_str = device
-            .flash_mb
-            .map(|mb| format!("{mb} MB"))
-            .unwrap_or_else(|| "SD Card".to_string());
+            .flash_mb.map_or_else(|| "SD Card".to_string(), |mb| format!("{mb} MB"));
         println!(
             "  {:16} - {:?} {:?}, {} RAM, {} flash, {}",
             device.name,
@@ -222,8 +220,8 @@ fn cmd_build_loader(rkboot_ini: &str, rkbin_base: &str, output: &str) {
     let rkbin_path = Path::new(rkbin_base);
     let output_path = Path::new(output);
 
-    println!("Building download.bin from {}", rkboot_ini);
-    println!("  rkbin base: {}", rkbin_base);
+    println!("Building download.bin from {rkboot_ini}");
+    println!("  rkbin base: {rkbin_base}");
 
     let config = match loader::parse_rkboot(rkboot_path) {
         Ok(cfg) => cfg,
@@ -258,16 +256,13 @@ fn cmd_build_loader(rkboot_ini: &str, rkbin_base: &str, output: &str) {
 fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String]) {
     let output_path = Path::new(output);
 
-    let device = match devices::get_device(device_name) {
-        Some(d) => d,
-        None => {
-            eprintln!("Unknown device: {device_name}");
-            eprintln!("Available devices:");
-            for d in devices::list_devices() {
-                eprintln!("  {d}");
-            }
-            std::process::exit(1);
+    let device = if let Some(d) = devices::get_device(device_name) { d } else {
+        eprintln!("Unknown device: {device_name}");
+        eprintln!("Available devices:");
+        for d in devices::list_devices() {
+            eprintln!("  {d}");
         }
+        std::process::exit(1);
     };
 
     // Parse extra variables
@@ -299,17 +294,14 @@ fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String]) {
         std::process::exit(1);
     }
 
-    println!("Environment image written to {}", output);
+    println!("Environment image written to {output}");
 }
 
 fn cmd_build_project(target_name: Option<&str>, clean: bool) {
     // Find project root
-    let project_root = match project::find_project_root() {
-        Some(root) => root,
-        None => {
-            eprintln!("Could not find lf.toml. Run 'lf init' to create a new project.");
-            std::process::exit(1);
-        }
+    let project_root = if let Some(root) = project::find_project_root() { root } else {
+        eprintln!("Could not find lf.toml. Run 'lf init' to create a new project.");
+        std::process::exit(1);
     };
 
     println!("Building project in: {}", project_root.display());
@@ -345,8 +337,7 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
     // Get build configuration
     let build_config = config.build;
     let build_dir = project_root.join(
-        build_config.build_dir.as_ref()
-            .map(|p| p.as_path())
+        build_config.build_dir.as_deref()
             .unwrap_or(Path::new("build"))
     );
     let output_dir = project_root.join("output");
@@ -376,22 +367,16 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
         }
 
         // Get device profile
-        let device_profile = match devices::get_device(&target.device) {
-            Some(profile) => profile,
-            None => {
-                eprintln!("Unknown device: {}", target.device);
-                std::process::exit(1);
-            }
+        let device_profile = if let Some(profile) = devices::get_device(&target.device) { profile } else {
+            eprintln!("Unknown device: {}", target.device);
+            std::process::exit(1);
         };
 
         // Determine rootfs config
         let rootfs_config = if let Some(ref rootfs_name) = target.rootfs {
-            match config.rootfs.get(rootfs_name) {
-                Some(cfg) => cfg,
-                None => {
-                    eprintln!("Rootfs config not found: {rootfs_name}");
-                    std::process::exit(1);
-                }
+            if let Some(cfg) = config.rootfs.get(rootfs_name) { cfg } else {
+                eprintln!("Rootfs config not found: {rootfs_name}");
+                std::process::exit(1);
             }
         } else {
             eprintln!("No rootfs specified for target: {}", target.device);
@@ -407,9 +392,7 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
         let rootfs_img = target_build_dir.join("rootfs.img");
 
         // Use Docker to build rootfs
-        let cache_dir = std::env::var("HOME")
-            .map(|h| PathBuf::from(h).join(".cache/lf/docker"))
-            .unwrap_or_else(|_| PathBuf::from("/tmp/lf-cache/docker"));
+        let cache_dir = std::env::var("HOME").map_or_else(|_| PathBuf::from("/tmp/lf-cache/docker"), |h| PathBuf::from(h).join(".cache/lf/docker"));
 
         if let Err(e) = build::docker::build_rootfs_docker(
             rootfs_config,
@@ -495,16 +478,13 @@ fn cmd_build_rootfs(source: &str, device_name: &str, output: &str) {
     let source_path = Path::new(source);
     let output_path = Path::new(output);
 
-    let device = match devices::get_device(device_name) {
-        Some(d) => d,
-        None => {
-            eprintln!("Unknown device: {device_name}");
-            eprintln!("Available devices:");
-            for d in devices::list_devices() {
-                eprintln!("  {d}");
-            }
-            std::process::exit(1);
+    let device = if let Some(d) = devices::get_device(device_name) { d } else {
+        eprintln!("Unknown device: {device_name}");
+        eprintln!("Available devices:");
+        for d in devices::list_devices() {
+            eprintln!("  {d}");
         }
+        std::process::exit(1);
     };
 
     if device.boot_medium != devices::BootMedium::SpiNand {
@@ -514,14 +494,14 @@ fn cmd_build_rootfs(source: &str, device_name: &str, output: &str) {
     }
 
     println!("Building rootfs.img for {} ({:?})", device.name, device.soc);
-    println!("  Source: {}", source);
+    println!("  Source: {source}");
 
     if let Err(e) = rootfs::build_rootfs_img(source_path, output_path, device) {
         eprintln!("Failed to build rootfs.img: {e}");
         std::process::exit(1);
     }
 
-    println!("Rootfs image written to {}", output);
+    println!("Rootfs image written to {output}");
 }
 
 fn open_or_die(path: Option<&str>, serial: Option<&str>) -> usb_protocol::DeviceCtx {
@@ -566,12 +546,9 @@ fn cmd_flash(file: &str, path: Option<&str>) {
     print_device(&dev);
 
     let dev = if dev.maskrom {
-        let boot_data = match fw.boot_data() {
-            Some(d) => d,
-            None => {
-                eprintln!("Device in maskrom mode but firmware has no boot section");
-                std::process::exit(1);
-            }
+        let boot_data = if let Some(d) = fw.boot_data() { d } else {
+            eprintln!("Device in maskrom mode but firmware has no boot section");
+            std::process::exit(1);
         };
         println!("Device in maskrom mode, uploading boot loader...");
         if let Err(e) = dev.maskrom_upload(boot_data) {
@@ -743,16 +720,13 @@ fn adb_vendor_read(conn: &adb::AdbConn, id: u16) {
     }
     let hex = &out;
     // Decode hex to bytes, print as UTF-8
-    match hex_decode(&hex) {
-        Some(data) => {
-            let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
-            let sn = String::from_utf8_lossy(&data[..end]);
-            println!("{sn}");
-        }
-        None => {
-            eprintln!("Invalid hex output from helper: {hex}");
-            std::process::exit(1);
-        }
+    if let Some(data) = hex_decode(hex) {
+        let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+        let sn = String::from_utf8_lossy(&data[..end]);
+        println!("{sn}");
+    } else {
+        eprintln!("Invalid hex output from helper: {hex}");
+        std::process::exit(1);
     }
 }
 
@@ -775,7 +749,7 @@ fn adb_vendor_write(conn: &adb::AdbConn, id: u16, value: &str) {
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len())
@@ -996,7 +970,7 @@ fn build_cli() -> Command {
 }
 
 fn dispatch(matches: ArgMatches) {
-    let device = matches.get_one::<String>("device").map(|s| s.as_str());
+    let device = matches.get_one::<String>("device").map(std::string::String::as_str);
 
     match matches.subcommand() {
         Some(("init", sub)) => {
@@ -1007,11 +981,11 @@ fn dispatch(matches: ArgMatches) {
         Some(("device", sub)) => match sub.subcommand() {
             Some(("list", _)) => cmd_device_list(),
             Some(("shell", sub)) => {
-                let serial = sub.get_one::<String>("serial").map(|s| s.as_str());
+                let serial = sub.get_one::<String>("serial").map(std::string::String::as_str);
                 cmd_device_shell(device, serial);
             }
             Some(("serial", sub)) => {
-                let serial = sub.get_one::<String>("serial").map(|s| s.as_str());
+                let serial = sub.get_one::<String>("serial").map(std::string::String::as_str);
                 match sub.subcommand() {
                     Some(("read", _)) => cmd_serial_read(device, serial),
                     Some(("write", sub)) => {
@@ -1032,15 +1006,15 @@ fn dispatch(matches: ArgMatches) {
         },
         Some(("build", sub)) => {
             // Check if a subcommand was provided
-            if let Some(_) = sub.subcommand() {
+            if sub.subcommand().is_some() {
                 // Handle subcommands
                 match sub.subcommand() {
                     Some(("pack", sub)) => {
                 let package_file = sub.get_one::<String>("package-file").unwrap();
                 let base_dir = sub.get_one::<String>("base-dir").unwrap();
                 let output = sub.get_one::<String>("output").unwrap();
-                let device_profile = sub.get_one::<String>("device-profile").map(|s| s.as_str());
-                let model = sub.get_one::<String>("model").map(|s| s.as_str());
+                let device_profile = sub.get_one::<String>("device-profile").map(std::string::String::as_str);
+                let model = sub.get_one::<String>("model").map(std::string::String::as_str);
                 let manufacturer = sub.get_one::<String>("manufacturer").unwrap();
                 let chip_type = sub.get_one::<u32>("chip-type").copied();
                 cmd_build_pack(
@@ -1064,8 +1038,7 @@ fn dispatch(matches: ArgMatches) {
                 let output = sub.get_one::<String>("output").unwrap();
                 let extra_vars: Vec<String> = sub
                     .get_many::<String>("var")
-                    .unwrap_or_default()
-                    .map(|s| s.clone())
+                    .unwrap_or_default().cloned()
                     .collect();
                 cmd_build_env(device_name, output, &extra_vars);
             }
@@ -1080,7 +1053,7 @@ fn dispatch(matches: ArgMatches) {
                 }
             } else {
                 // No subcommand - run full build from lf.toml
-                let target = sub.get_one::<String>("target").map(|s| s.as_str());
+                let target = sub.get_one::<String>("target").map(std::string::String::as_str);
                 let clean = sub.get_flag("clean");
                 cmd_build_project(target, clean);
             }
@@ -1090,20 +1063,20 @@ fn dispatch(matches: ArgMatches) {
             cmd_flash(file, device);
         }
         Some(("read", sub)) => {
-            let serial = sub.get_one::<String>("serial").map(|s| s.as_str());
+            let serial = sub.get_one::<String>("serial").map(std::string::String::as_str);
             let sector = *sub.get_one::<u32>("sector").unwrap();
             let count = *sub.get_one::<u32>("count").unwrap();
             let outfile = sub.get_one::<String>("outfile").unwrap();
             cmd_read(sector, count, outfile, device, serial);
         }
         Some(("erase", sub)) => {
-            let serial = sub.get_one::<String>("serial").map(|s| s.as_str());
+            let serial = sub.get_one::<String>("serial").map(std::string::String::as_str);
             let sector = *sub.get_one::<u32>("sector").unwrap();
             let count = *sub.get_one::<u32>("count").unwrap();
             cmd_erase(sector, count, device, serial);
         }
         Some(("reset", sub)) => {
-            let serial = sub.get_one::<String>("serial").map(|s| s.as_str());
+            let serial = sub.get_one::<String>("serial").map(std::string::String::as_str);
             cmd_reset(device, serial);
         }
         _ => {

@@ -2,7 +2,6 @@
 
 use crate::devices::DeviceProfile;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
@@ -68,9 +67,9 @@ pub fn generate_env_txt(
             let mut offset_kb = 0u32;
             for (name, size_kb) in sd_parts {
                 if offset_kb > 0 {
-                    parts.push(format!("{}K@{}K({})", size_kb, offset_kb, name));
+                    parts.push(format!("{size_kb}K@{offset_kb}K({name})"));
                 } else {
-                    parts.push(format!("{}K({})", size_kb, name));
+                    parts.push(format!("{size_kb}K({name})"));
                 }
                 offset_kb += size_kb;
             }
@@ -101,7 +100,7 @@ pub fn generate_env_txt(
 
     // Add extra variables
     for (key, value) in extra_vars {
-        lines.push(format!("{}={}", key, value));
+        lines.push(format!("{key}={value}"));
     }
 
     lines.join("\n") + "\n"
@@ -122,7 +121,7 @@ pub fn build_env_img(
     // Call mkenvimage
     let output = Command::new("mkenvimage")
         .arg("-s")
-        .arg(format!("{}", size_bytes))
+        .arg(format!("{size_bytes}"))
         .arg("-o")
         .arg(output_path)
         .arg(&env_txt_path)

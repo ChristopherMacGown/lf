@@ -16,7 +16,7 @@ pub struct PackageEntry {
 }
 
 /// Parse a Rockchip package-file format.
-/// Each line: "partition_name<TAB>image_path"
+/// Each line: "`partition_name`<TAB>`image_path`"
 /// Special entries: "package-file", "bootloader", "parameter"
 pub fn parse_package_file(path: &Path) -> Result<Vec<PackageEntry>, String> {
     let content = fs::read_to_string(path)
@@ -203,7 +203,7 @@ pub fn build_rkfw(
 
 /// Build a complete firmware image from a package-file.
 /// Returns RKFW if boot loader is present, otherwise just RKAF.
-/// If partition_offsets is provided, uses those for flash offsets, otherwise uses defaults.
+/// If `partition_offsets` is provided, uses those for flash offsets, otherwise uses defaults.
 pub fn build_firmware_from_package(
     package_file: &Path,
     base_dir: &Path,

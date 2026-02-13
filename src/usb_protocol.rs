@@ -69,7 +69,7 @@ fn chip_name_for_pid(pid: u16) -> Option<&'static str> {
 fn gen_tag() -> u32 {
     let mut tag: u32 = 0;
     for _ in 0..4 {
-        tag = (tag << 8) | (rand::random::<u8>() as u32);
+        tag = (tag << 8) | u32::from(rand::random::<u8>());
     }
     tag
 }
@@ -131,7 +131,7 @@ fn parse_csw(buf: &[u8; 13], expected_tag: u32) -> Result<u8, String> {
 
 impl DeviceCtx {
     /// Claim USB interface 0 for bulk transfers. Must be called before
-    /// any bulk I/O (read_lba, write_lba, etc). Not needed for maskrom
+    /// any bulk I/O (`read_lba`, `write_lba`, etc). Not needed for maskrom
     /// control transfers.
     pub fn claim_interface(&mut self) -> Result<(), String> {
         if self.handle.kernel_driver_active(0).unwrap_or(false) {
@@ -269,27 +269,27 @@ impl DeviceCtx {
         Ok(cap)
     }
 
-    /// Read sectors from flash. Automatically chunks to MAX_LBA_SECTORS.
+    /// Read sectors from flash. Automatically chunks to `MAX_LBA_SECTORS`.
     pub fn read_lba(&self, sector: u32, total_sectors: u32) -> Result<Vec<u8>, String> {
         let mut result = Vec::with_capacity(total_sectors as usize * 512);
         let mut remaining = total_sectors;
         let mut addr = sector;
         while remaining > 0 {
-            let n = std::cmp::min(MAX_LBA_SECTORS as u32, remaining) as u16;
-            let byte_len = n as u32 * 512;
+            let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), remaining) as u16;
+            let byte_len = u32::from(n) * 512;
             let tag = gen_tag();
             let cbw = build_cbw(tag, byte_len, FLAG_IN, 10, 0x14, 0x00, addr, n);
             let data = self.execute_read(&cbw, tag, byte_len as usize)?;
             result.extend_from_slice(&data);
-            addr += n as u32;
-            remaining -= n as u32;
+            addr += u32::from(n);
+            remaining -= u32::from(n);
         }
         Ok(result)
     }
 
-    /// Write a single LBA chunk (up to MAX_LBA_SECTORS). Retries once on CSW error.
+    /// Write a single LBA chunk (up to `MAX_LBA_SECTORS`). Retries once on CSW error.
     pub fn write_lba_raw(&self, sector: u32, count: u16, data: &[u8]) -> Result<(), String> {
-        let byte_len = count as u32 * 512;
+        let byte_len = u32::from(count) * 512;
         let tag = gen_tag();
         let cbw = build_cbw(tag, byte_len, FLAG_OUT, 10, 0x15, 0x00, sector, count);
         let status = self.execute_write(&cbw, tag, data)?;
@@ -305,9 +305,9 @@ impl DeviceCtx {
         Ok(())
     }
 
-    /// Write sectors to flash. Automatically chunks to MAX_LBA_SECTORS.
+    /// Write sectors to flash. Automatically chunks to `MAX_LBA_SECTORS`.
     pub fn write_lba(&self, sector: u32, data: &[u8]) -> Result<(), String> {
-        let total_sectors = ((data.len() + 511) / 512) as u16;
+        let total_sectors = data.len().div_ceil(512) as u16;
         let mut remaining = total_sectors;
         let mut addr = sector;
         let mut offset = 0usize;
@@ -318,7 +318,7 @@ impl DeviceCtx {
             let mut chunk = vec![0u8; byte_len];
             chunk[..end - offset].copy_from_slice(&data[offset..end]);
             self.write_lba_raw(addr, n, &chunk)?;
-            addr += n as u32;
+            addr += u32::from(n);
             offset += byte_len;
             remaining -= n;
         }
@@ -329,35 +329,35 @@ impl DeviceCtx {
         let mut remaining = total_sectors;
         let mut addr = sector;
         while remaining > 0 {
-            let n = std::cmp::min(MAX_LBA_SECTORS as u32, remaining) as u16;
+            let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), remaining) as u16;
             let tag = gen_tag();
             let cbw = build_cbw(tag, 0, FLAG_OUT, 10, 0x25, 0x00, addr, n);
             let status = self.execute_nodata(&cbw, tag)?;
             if status != 0 {
                 return Err(format!("EraseLBA failed at sector {addr}"));
             }
-            addr += n as u32;
-            remaining -= n as u32;
+            addr += u32::from(n);
+            remaining -= u32::from(n);
         }
         Ok(())
     }
 
     /// Read from vendor storage. Opcode 0x27.
-    /// index = item ID (e.g. 1 for SN_ID), vs_type = 0 for vendor partition.
+    /// index = item ID (e.g. 1 for `SN_ID`), `vs_type` = 0 for vendor partition.
     pub fn vs_read(&self, index: u16, vs_type: u16) -> Result<Vec<u8>, String> {
         let tag = gen_tag();
-        let address = ((index as u32) << 16) | (vs_type as u32);
+        let address = (u32::from(index) << 16) | u32::from(vs_type);
         let len: u16 = 1024;
-        let cbw = build_cbw(tag, len as u32, FLAG_IN, 10, 0x27, 0x00, address, len);
+        let cbw = build_cbw(tag, u32::from(len), FLAG_IN, 10, 0x27, 0x00, address, len);
         self.execute_read(&cbw, tag, len as usize)
     }
 
     /// Write to vendor storage. Opcode 0x26.
     pub fn vs_write(&self, index: u16, vs_type: u16, data: &[u8]) -> Result<(), String> {
         let tag = gen_tag();
-        let address = ((index as u32) << 16) | (vs_type as u32);
+        let address = (u32::from(index) << 16) | u32::from(vs_type);
         let len = data.len() as u16;
-        let cbw = build_cbw(tag, len as u32, FLAG_OUT, 10, 0x26, 0x00, address, len);
+        let cbw = build_cbw(tag, u32::from(len), FLAG_OUT, 10, 0x26, 0x00, address, len);
         let status = self.execute_write(&cbw, tag, data)?;
         if status != 0 {
             return Err(format!("VS write failed with status {status}"));
@@ -400,7 +400,7 @@ impl DeviceCtx {
         len += 2;
 
         let mut total = 0;
-        let total_chunks = (len + 4095) / 4096;
+        let total_chunks = len.div_ceil(4096);
         let mut chunk_num = 0;
         while total < len {
             let chunk = std::cmp::min(4096, len - total);
@@ -521,7 +521,7 @@ impl DeviceCtx {
         eprintln!();
 
         if data_delay > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(data_delay as u64));
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(data_delay)));
         }
         Ok(())
     }
@@ -543,7 +543,7 @@ pub fn usb_path<C: rusb::UsbContext>(device: &rusb::Device<C>) -> String {
     let bus = device.bus_number();
     match device.port_numbers() {
         Ok(ports) if !ports.is_empty() => {
-            let ports: Vec<String> = ports.iter().map(|p| p.to_string()).collect();
+            let ports: Vec<String> = ports.iter().map(std::string::ToString::to_string).collect();
             format!("{bus}-{}", ports.join("."))
         }
         _ => format!("{bus}-{}", device.address()),
@@ -706,11 +706,10 @@ pub fn open_device(
             None => continue,
         };
 
-        if let Some(match_path) = match_path {
-            if usb_path(&device) != match_path {
+        if let Some(match_path) = match_path
+            && usb_path(&device) != match_path {
                 continue;
             }
-        }
 
         let handle = device
             .open()
@@ -757,8 +756,7 @@ pub fn open_device(
                             .read_manufacturer_string(lang, &desc, Duration::from_millis(200))
                             .ok()
                     })
-                    .map(|s| !s.is_empty())
-                    .unwrap_or(false);
+                    .is_some_and(|s| !s.is_empty());
             !bcd_loader && !has_strings
         };
 

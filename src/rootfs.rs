@@ -2,7 +2,6 @@
 
 use crate::devices::DeviceProfile;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
@@ -27,9 +26,9 @@ pub fn build_ubifs(
 ) -> Result<(), String> {
     let output = Command::new("mkfs.ubifs")
         .arg("-x").arg("lzo")                           // LZO compression
-        .arg("-e").arg(format!("{}", NAND_LEB_SIZE))   // LEB size
-        .arg("-m").arg(format!("{}", NAND_PAGE_SIZE))  // Min I/O (page size)
-        .arg("-c").arg(format!("{}", max_leb_count))   // Max LEB count
+        .arg("-e").arg(format!("{NAND_LEB_SIZE}"))   // LEB size
+        .arg("-m").arg(format!("{NAND_PAGE_SIZE}"))  // Min I/O (page size)
+        .arg("-c").arg(format!("{max_leb_count}"))   // Max LEB count
         .arg("-d").arg(source_dir)                      // Source directory
         .arg("-F")                                      // Space fixup
         .arg("-v")                                      // Verbose
@@ -74,8 +73,8 @@ pub fn build_ubi(
     // Call ubinize
     let output = Command::new("ubinize")
         .arg("-o").arg(output_path)
-        .arg("-m").arg(format!("{}", NAND_PAGE_SIZE))
-        .arg("-p").arg(format!("{}", NAND_ERASE_BLOCK_SIZE))
+        .arg("-m").arg(format!("{NAND_PAGE_SIZE}"))
+        .arg("-p").arg(format!("{NAND_ERASE_BLOCK_SIZE}"))
         .arg("-v")
         .arg(&ubinize_cfg)
         .output()

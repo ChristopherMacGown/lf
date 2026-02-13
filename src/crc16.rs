@@ -39,7 +39,7 @@ const TABLE: [u16; 256] = [
 pub fn crc16(data: &[u8]) -> u16 {
     let mut crc: u16 = 0xFFFF;
     for &b in data {
-        crc = TABLE[((crc >> 8) ^ b as u16) as usize & 0xFF] ^ (crc << 8);
+        crc = TABLE[((crc >> 8) ^ u16::from(b)) as usize & 0xFF] ^ (crc << 8);
     }
     crc
 }

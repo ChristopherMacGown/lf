@@ -14,13 +14,13 @@ const ADB_SUBCLASS: u8 = 0x42;
 const ADB_PROTOCOL: u8 = 0x01;
 
 // ADB protocol constants
-const A_CNXN: u32 = 0x4e584e43; // "CNXN"
-const A_OPEN: u32 = 0x4e45504f; // "OPEN"
-const A_OKAY: u32 = 0x59414b4f; // "OKAY"
-const A_CLSE: u32 = 0x45534c43; // "CLSE"
-const A_WRTE: u32 = 0x45545257; // "WRTE"
+const A_CNXN: u32 = 0x4e58_4e43; // "CNXN"
+const A_OPEN: u32 = 0x4e45_504f; // "OPEN"
+const A_OKAY: u32 = 0x5941_4b4f; // "OKAY"
+const A_CLSE: u32 = 0x4553_4c43; // "CLSE"
+const A_WRTE: u32 = 0x4554_5257; // "WRTE"
 
-const ADB_VERSION: u32 = 0x01000000;
+const ADB_VERSION: u32 = 0x0100_0000;
 const MAX_PAYLOAD: u32 = 4096;
 const USB_TIMEOUT: Duration = Duration::from_millis(2000);
 const USB_READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -42,7 +42,7 @@ struct AdbMsg {
 
 impl AdbMsg {
     fn new(command: u32, arg0: u32, arg1: u32, data: &[u8]) -> Self {
-        let checksum = data.iter().fold(0u32, |acc, &b| acc.wrapping_add(b as u32));
+        let checksum = data.iter().fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)));
         Self {
             command,
             arg0,
@@ -124,11 +124,10 @@ impl AdbConn {
             }
 
             // Check path filter
-            if let Some(path) = path_filter {
-                if crate::usb_protocol::usb_path(&device) != path {
+            if let Some(path) = path_filter
+                && crate::usb_protocol::usb_path(&device) != path {
                     continue;
                 }
-            }
 
             let handle = match device.open() {
                 Ok(h) => h,
@@ -146,8 +145,7 @@ impl AdbConn {
                             .read_serial_number_string(lang, &desc, Duration::from_millis(200))
                             .ok()
                     })
-                    .map(|s| s.starts_with(filter))
-                    .unwrap_or(false);
+                    .is_some_and(|s| s.starts_with(filter));
                 if !serial_match {
                     continue;
                 }
@@ -280,7 +278,7 @@ impl AdbConn {
         Err("ADB not responding (is adbd running on the device?)".to_string())
     }
 
-    /// Open a named stream, returns (local_id, remote_id).
+    /// Open a named stream, returns (`local_id`, `remote_id`).
     fn open_stream(&self, dest: &str) -> Result<(u32, u32), String> {
         let local_id: u32 = 1;
         let dest_bytes = format!("{dest}\0");
@@ -613,7 +611,7 @@ fn terminal_raw_mode() -> Result<libc::termios, io::Error> {
         raw.c_cc[libc::VMIN] = 1;
         raw.c_cc[libc::VTIME] = 0;
 
-        if libc::tcsetattr(fd, libc::TCSAFLUSH, &raw) != 0 {
+        if libc::tcsetattr(fd, libc::TCSAFLUSH, &raw const raw) != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(orig)
@@ -623,7 +621,7 @@ fn terminal_raw_mode() -> Result<libc::termios, io::Error> {
 #[cfg(unix)]
 fn terminal_restore(orig: libc::termios) {
     unsafe {
-        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &orig);
+        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &raw const orig);
     }
 }
 

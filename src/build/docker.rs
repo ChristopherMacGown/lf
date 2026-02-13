@@ -58,15 +58,14 @@ fn generate_alpine_dockerfile(
     for (i, script) in scripts.iter().enumerate() {
         let script_name = script.file_name().unwrap().to_string_lossy();
         dockerfile.push_str(&format!(
-            "\n# Run setup script {}\nCOPY scripts/{} /tmp/setup{}.sh\n\
-             RUN chmod +x /tmp/setup{}.sh && /tmp/setup{}.sh && rm /tmp/setup{}.sh\n",
-            script_name, script_name, i, i, i, i
+            "\n# Run setup script {script_name}\nCOPY scripts/{script_name} /tmp/setup{i}.sh\n\
+             RUN chmod +x /tmp/setup{i}.sh && /tmp/setup{i}.sh && rm /tmp/setup{i}.sh\n"
         ));
     }
 
     // Set up init system
-    if let Some(init) = &config.init {
-        if init == "openrc" {
+    if let Some(init) = &config.init
+        && init == "openrc" {
             dockerfile.push_str(
                 "\n# Configure OpenRC\n\
                  RUN rc-update add devfs sysinit && \\\n\
@@ -81,7 +80,6 @@ fn generate_alpine_dockerfile(
                      rc-update add savecache shutdown\n"
             );
         }
-    }
 
     // Final cleanup
     dockerfile.push_str(
@@ -149,22 +147,20 @@ fn generate_ubuntu_dockerfile(
     for (i, script) in scripts.iter().enumerate() {
         let script_name = script.file_name().unwrap().to_string_lossy();
         dockerfile.push_str(&format!(
-            "\n# Run setup script {}\nCOPY scripts/{} /tmp/setup{}.sh\n\
-             RUN chmod +x /tmp/setup{}.sh && /tmp/setup{}.sh && rm /tmp/setup{}.sh\n",
-            script_name, script_name, i, i, i, i
+            "\n# Run setup script {script_name}\nCOPY scripts/{script_name} /tmp/setup{i}.sh\n\
+             RUN chmod +x /tmp/setup{i}.sh && /tmp/setup{i}.sh && rm /tmp/setup{i}.sh\n"
         ));
     }
 
     // Set up init system
-    if let Some(init) = &config.init {
-        if init == "systemd" {
+    if let Some(init) = &config.init
+        && init == "systemd" {
             dockerfile.push_str(
                 "\n# Configure systemd\n\
                  RUN systemctl preset-all && \\\n\
                      systemctl enable systemd-networkd || true\n"
             );
         }
-    }
 
     // Final cleanup
     dockerfile.push_str(
@@ -205,7 +201,7 @@ pub fn build_rootfs_docker(
 ) -> Result<(), String> {
     // Resolve overlay path
     let overlay_path = config.overlay.as_ref().map(|p| project_root.join(p));
-    let overlay_exists = overlay_path.as_ref().map_or(false, |p| p.exists());
+    let overlay_exists = overlay_path.as_ref().is_some_and(|p| p.exists());
 
     // Resolve script paths
     let scripts: Vec<PathBuf> = config
@@ -268,7 +264,7 @@ pub fn build_rootfs_docker(
     };
 
     println!("Building Docker image with layer caching...");
-    println!("  Platform: {}", platform);
+    println!("  Platform: {platform}");
     let build_output = Command::new("docker")
         .arg("buildx")
         .arg("build")

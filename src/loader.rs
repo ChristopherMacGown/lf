@@ -124,14 +124,13 @@ pub fn parse_rkboot(path: &Path) -> Result<RkbootConfig, String> {
     }
     // LOADER entries in order (FlashData, Hpmcu, FlashBoot)
     for loader_name in ["FlashData", "Hpmcu", "FlashBoot"] {
-        if let Some(path) = loader_map.get(loader_name) {
-            if !path.is_empty() {
+        if let Some(path) = loader_map.get(loader_name)
+            && !path.is_empty() {
                 loader_entries.push(RkbootEntry {
                     path: path.clone(),
                     sleep: 0,
                 });
             }
-        }
     }
 
     if chip_name.is_empty() {
@@ -226,10 +225,10 @@ fn build_entry(
 
 /// Align size to nearest multiple
 fn align_up(size: usize, alignment: usize) -> usize {
-    (size + alignment - 1) / alignment * alignment
+    size.div_ceil(alignment) * alignment
 }
 
-/// Custom CRC32 for boot_merger (non-standard polynomial)
+/// Custom CRC32 for `boot_merger` (non-standard polynomial)
 fn boot_crc32(data: &[u8]) -> u32 {
     // CRC32 table from boot_merger.c:33-77
     const CRC_TABLE: [u32; 256] = [
@@ -269,7 +268,7 @@ fn boot_crc32(data: &[u8]) -> u32 {
 
     let mut crc = 0u32;
     for &byte in data {
-        let index = ((crc >> 24) ^ (byte as u32)) as u8;
+        let index = ((crc >> 24) ^ u32::from(byte)) as u8;
         crc = (crc << 8) ^ CRC_TABLE[index as usize];
     }
     crc
@@ -350,8 +349,8 @@ pub fn build_download_bin(
     buf[4..6].copy_from_slice(&(LDR_HEADER_SIZE as u16).to_le_bytes());
 
     // Version (BCD)
-    let version_bcd = (get_bcd(config.version_major) as u32) << 8
-        | (get_bcd(config.version_minor) as u32);
+    let version_bcd = u32::from(get_bcd(config.version_major)) << 8
+        | u32::from(get_bcd(config.version_minor));
     buf[6..10].copy_from_slice(&version_bcd.to_le_bytes());
 
     // Merger version

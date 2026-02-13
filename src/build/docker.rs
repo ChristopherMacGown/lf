@@ -17,9 +17,7 @@ fn generate_alpine_dockerfile(
 
     // Map arch to Alpine arch names
     let alpine_arch = match arch {
-        "armv7" => "armv7",
-        "armhf" => "armv7",
-        "arm" => "armv7",
+        "armv7" | "armhf" | "arm" => "armv7",
         _ => arch,
     };
 

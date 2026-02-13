@@ -34,12 +34,16 @@ style = { level = "deny", priority = -1 }
 
 format_collect = "deny"
 uninlined_format_args = "deny"
+format_push_string = "deny"
+format_in_format_args = "deny"
 unreadable_literal = "deny"
 needless_pass_by_ref_mut = "deny"
 needless_pass_by_value = "deny"
 expect_used = "deny"
 unwrap_used = "deny"
 large_stack_arrays = "warn"
+manual_let_else = "deny"
+option_if_let_else = "deny"
 
 # restrict
 exhaustive_enums = "warn"

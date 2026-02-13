@@ -228,12 +228,12 @@ pub fn build_rootfs_docker(
     // Create temporary build context
     let temp_dir = std::env::temp_dir().join(format!("lf_docker_build_{}", std::process::id()));
     fs::create_dir_all(&temp_dir)
-        .map_err(|e| format!("Failed to create temp build context: {e}"))?;
+        .map_err(|e| Error::Build(format!("Failed to create temp build context: {e}")))?;
 
     // Write Dockerfile
     let dockerfile_path = temp_dir.join("Dockerfile");
     fs::write(&dockerfile_path, dockerfile_content)
-        .map_err(|e| format!("Failed to write Dockerfile: {e}"))?;
+        .map_err(|e| Error::Build(format!("Failed to write Dockerfile: {e}")))?;
 
     // Copy overlay if present
     if let Some(ref overlay) = overlay_path
@@ -247,21 +247,21 @@ pub fn build_rootfs_docker(
     if !scripts.is_empty() {
         let scripts_dir = temp_dir.join("scripts");
         fs::create_dir_all(&scripts_dir)
-            .map_err(|e| format!("Failed to create scripts directory: {e}"))?;
+            .map_err(|e| Error::Build(format!("Failed to create scripts directory: {e}")))?;
 
         for script_path in &scripts {
             if script_path.exists()
                 && let Some(script_name) = script_path.file_name()
             {
                 fs::copy(script_path, scripts_dir.join(script_name))
-                    .map_err(|e| format!("Failed to copy script {}: {e}", script_path.display()))?;
+                    .map_err(|e| Error::Build(format!("Failed to copy script {}: {e}", script_path.display())))?;
             }
         }
     }
 
     // Create cache directory
     fs::create_dir_all(cache_dir)
-        .map_err(|e| format!("Failed to create cache directory: {e}"))?;
+        .map_err(|e| Error::Build(format!("Failed to create cache directory: {e}")))?;
 
     // Build image with buildx and cache
     let image_tag = format!("lf-rootfs-{}:{}", config.rootfs_type, std::process::id());
@@ -285,7 +285,7 @@ pub fn build_rootfs_docker(
         .arg("-t").arg(&image_tag)
         .arg(&temp_dir)
         .output()
-        .map_err(|e| format!("Failed to execute docker buildx: {e}"))?;
+        .map_err(|e| Error::Build(format!("Failed to execute docker buildx: {e}")))?;
 
     if !build_output.status.success() {
         let stderr = String::from_utf8_lossy(&build_output.stderr);
@@ -301,7 +301,7 @@ pub fn build_rootfs_docker(
         .arg("create")
         .arg(&image_tag)
         .output()
-        .map_err(|e| format!("Failed to create container: {e}"))?;
+        .map_err(|e| Error::Build(format!("Failed to create container: {e}")))?;
 
     if !create_output.status.success() {
         let stderr = String::from_utf8_lossy(&create_output.stderr);
@@ -317,7 +317,7 @@ pub fn build_rootfs_docker(
         .arg(format!("{container_id}:/rootfs.tar.gz"))
         .arg(output_tarball)
         .output()
-        .map_err(|e| format!("Failed to copy tarball from container: {e}"))?;
+        .map_err(|e| Error::Build(format!("Failed to copy tarball from container: {e}")))?;
 
     // Clean up container
     let _ = Command::new("docker").arg("rm").arg(&container_id).output();
@@ -337,20 +337,20 @@ pub fn build_rootfs_docker(
 /// Recursively copy directory
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)
-        .map_err(|e| format!("Failed to create directory {}: {e}", dst.display()))?;
+        .map_err(|e| Error::Build(format!("Failed to create directory {}: {e}", dst.display())))?;
 
     for entry in fs::read_dir(src)
-        .map_err(|e| format!("Failed to read directory {}: {e}", src.display()))?
+        .map_err(|e| Error::Build(format!("Failed to read directory {}: {e}", src.display())))?
     {
-        let entry = entry.map_err(|e| format!("Failed to read directory entry: {e}"))?;
+        let entry = entry.map_err(|e| Error::Build(format!("Failed to read directory entry: {e}")))?;
         let ty = entry.file_type()
-            .map_err(|e| format!("Failed to get file type: {e}"))?;
+            .map_err(|e| Error::Build(format!("Failed to get file type: {e}")))?;
 
         if ty.is_dir() {
             copy_dir_all(&entry.path(), &dst.join(entry.file_name()))?;
         } else {
             fs::copy(entry.path(), dst.join(entry.file_name()))
-                .map_err(|e| format!("Failed to copy file: {e}"))?;
+                .map_err(|e| Error::Build(format!("Failed to copy file: {e}")))?;
         }
     }
 

@@ -3,13 +3,10 @@
 pub mod docker;
 
 use crate::error::{Error, Result};
+use crate::firmware::{RKFW_HEADER_SIZE, RKAF_HEADER_SIZE, RKAF_ENTRY_SIZE};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-
-const RKFW_HEADER_SIZE: usize = 102;
-const RKAF_HEADER_SIZE: usize = 140;
-const RKAF_ENTRY_SIZE: usize = 112;
 
 pub struct PackageEntry {
     pub name: String,
@@ -21,7 +18,7 @@ pub struct PackageEntry {
 /// Special entries: "package-file", "bootloader", "parameter"
 pub fn parse_package_file(path: &Path) -> Result<Vec<PackageEntry>> {
     let content = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read package-file: {e}"))?;
+        .map_err(|e| Error::Build(format!("Failed to read package-file: {e}")))?;
 
     let mut entries = Vec::new();
     for line in content.lines() {
@@ -67,7 +64,7 @@ pub fn build_rkaf(
     for (_name, path, _) in entries {
         let full_path = base_dir.join(path);
         let data = fs::read(&full_path)
-            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            .map_err(|e| Error::Build(format!("Failed to read {}: {e}", path.display())))?;
 
         let offset_u32 = u32::try_from(current_offset)
             .map_err(|_| Error::Build(format!("Firmware too large: total size {current_offset} exceeds 4GB maximum")))?;
@@ -299,7 +296,7 @@ pub fn build_firmware_from_package(
     if let Some(boot) = boot_entry {
         let boot_path = base_dir.join(&boot.path);
         let boot_data = fs::read(&boot_path)
-            .map_err(|e| format!("Failed to read boot loader: {e}"))?;
+            .map_err(|e| Error::Build(format!("Failed to read boot loader: {e}")))?;
 
         build_rkfw(&rkaf_data, &boot_data, chip_type, 1)
     } else {

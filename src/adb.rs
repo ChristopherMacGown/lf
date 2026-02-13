@@ -5,11 +5,10 @@
 // Uses shell v1 (raw stream) — no shell_v2 multiplexing.
 
 use crate::error::{Error, Result};
+use crate::usb_protocol::ROCKCHIP_VID;
 use rusb::{Context, DeviceHandle, UsbContext};
 use std::io::{self, Read, Write};
 use std::time::Duration;
-
-const ROCKCHIP_VID: u16 = 0x2207;
 const ADB_CLASS: u8 = 0xFF;
 const ADB_SUBCLASS: u8 = 0x42;
 const ADB_PROTOCOL: u8 = 0x01;
@@ -118,11 +117,11 @@ pub struct AdbConn {
 impl AdbConn {
     /// Find and open an ADB device (VID 0x2207, ADB interface class 0xFF/0x42/0x01).
     pub fn open(path_filter: Option<&str>, serial_filter: Option<&str>) -> Result<Self> {
-        let ctx = Context::new().map_err(|e| format!("Failed to init libusb: {e}"))?;
+        let ctx = Context::new().map_err(|e| Error::Device(format!("Failed to init libusb: {e}")))?;
 
         for device in ctx
             .devices()
-            .map_err(|e| format!("Failed to list USB devices: {e}"))?
+            .map_err(|e| Error::Device(format!("Failed to list USB devices: {e}")))?
             .iter()
         {
             let Ok(desc) = device.device_descriptor() else { continue };
@@ -187,7 +186,7 @@ impl AdbConn {
                         }
                         handle
                             .claim_interface(iface)
-                            .map_err(|e| format!("Failed to claim ADB interface: {e}"))?;
+                            .map_err(|e| Error::Device(format!("Failed to claim ADB interface: {e}")))?;
 
                         return Ok(Self {
                             handle,
@@ -458,7 +457,7 @@ impl AdbConn {
         let orig_termios = if tty {
             Some(
                 terminal_raw_mode()
-                    .map_err(|e| format!("Failed to set terminal raw mode: {e}"))?,
+                    .map_err(|e| Error::Config(format!("Failed to set terminal raw mode: {e}")))?,
             )
         } else {
             None

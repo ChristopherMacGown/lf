@@ -5,9 +5,9 @@ use crate::error::{Error, Result};
 use std::fs;
 use std::path::Path;
 
-const RKFW_HEADER_SIZE: usize = 102; // 0x66
-const RKAF_HEADER_SIZE: usize = 140; // 0x8C
-const RKAF_ENTRY_SIZE: usize = 112; // 0x70
+pub const RKFW_HEADER_SIZE: usize = 102; // 0x66
+pub const RKAF_HEADER_SIZE: usize = 140; // 0x8C
+pub const RKAF_ENTRY_SIZE: usize = 112; // 0x70
 
 fn read_le16(data: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([data[off], data[off + 1]])
@@ -61,16 +61,22 @@ impl Firmware {
     }
 
     /// Get the raw data for a partition entry.
-    pub fn entry_data(&self, entry: &FirmwareEntry) -> &[u8] {
+    pub fn entry_data(&self, entry: &FirmwareEntry) -> Result<&[u8]> {
         let rkaf = self.rkaf_data();
         let start = entry.data_offset as usize;
-        let end = start + entry.data_size as usize;
-        &rkaf[start..end]
+        let end = start.checked_add(entry.data_size as usize)
+            .ok_or_else(|| Error::Firmware("Entry data offset overflow".to_string()))?;
+
+        rkaf.get(start..end)
+            .ok_or_else(|| Error::Firmware(format!(
+                "Entry '{}' data range {}..{} exceeds RKAF size {}",
+                entry.name, start, end, rkaf.len()
+            )))
     }
 }
 
 pub fn parse_firmware(path: &Path) -> Result<Firmware> {
-    let data = fs::read(path).map_err(|e| format!("Failed to read firmware file: {e}"))?;
+    let data = fs::read(path).map_err(|e| Error::Firmware(format!("Failed to read firmware file: {e}")))?;
     parse_firmware_data(data)
 }
 
@@ -138,14 +144,32 @@ fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware> {
     let mut entries = Vec::with_capacity(entry_count);
     for i in 0..entry_count {
         let base = RKAF_HEADER_SIZE + i * RKAF_ENTRY_SIZE;
-        entries.push(FirmwareEntry {
+        let entry = FirmwareEntry {
             name: read_cstring(rkaf, base, 32),
             path: read_cstring(rkaf, base + 0x20, 64),
             data_offset: read_le32(rkaf, base + 0x60),
             flash_offset: read_le32(rkaf, base + 0x64),
             padded_size: read_le32(rkaf, base + 0x68),
             data_size: read_le32(rkaf, base + 0x6C),
-        });
+        };
+
+        // Validate entry data range
+        let data_start = entry.data_offset as usize;
+        if let Some(data_end) = data_start.checked_add(entry.data_size as usize) {
+            if data_end > rkaf.len() {
+                return Err(Error::Firmware(format!(
+                    "Entry '{}' data range {}..{} exceeds RKAF size {}",
+                    entry.name, data_start, data_end, rkaf.len()
+                )));
+            }
+        } else {
+            return Err(Error::Firmware(format!(
+                "Entry '{}' data offset overflow: offset={}, size={}",
+                entry.name, entry.data_offset, entry.data_size
+            )));
+        }
+
+        entries.push(entry);
     }
 
     Ok(Firmware {
@@ -235,7 +259,7 @@ mod tests {
         let fw = parse_firmware_data(data).expect("unwrap");
 
         let entry = &fw.entries[0];
-        assert_eq!(fw.entry_data(entry), payload);
+        assert_eq!(fw.entry_data(entry).expect("unwrap"), payload);
     }
 
     #[test]
@@ -291,6 +315,28 @@ mod tests {
         data[0x88..0x8C].copy_from_slice(&100u32.to_le_bytes()); // 100 entries but no space
         let err = parse_firmware_data(data).err().expect("unwrap");
         assert!(matches!(err, Error::Firmware(ref msg) if msg.contains("entry table")), "got: {err}");
+    }
+
+    #[test]
+    fn error_entry_data_out_of_bounds() {
+        // Create RKAF with entry pointing past data end
+        let data_offset = RKAF_HEADER_SIZE + RKAF_ENTRY_SIZE;
+        let total = data_offset + 10; // Only 10 bytes of data
+        let mut buf = vec![0u8; total];
+
+        buf[0..4].copy_from_slice(b"RKAF");
+        buf[0x88..0x8C].copy_from_slice(&1u32.to_le_bytes()); // 1 entry
+
+        let base = RKAF_HEADER_SIZE;
+        let name = b"bad";
+        buf[base..base + 3].copy_from_slice(name);
+        buf[base + 0x60..base + 0x64].copy_from_slice(&(data_offset as u32).to_le_bytes()); // data_offset
+        buf[base + 0x64..base + 0x68].copy_from_slice(&0u32.to_le_bytes()); // flash_offset
+        buf[base + 0x68..base + 0x6C].copy_from_slice(&100u32.to_le_bytes()); // padded_size
+        buf[base + 0x6C..base + 0x70].copy_from_slice(&100u32.to_le_bytes()); // data_size=100 but only 10 bytes available
+
+        let err = parse_firmware_data(buf).err().expect("unwrap");
+        assert!(matches!(err, Error::Firmware(ref msg) if msg.contains("exceeds RKAF size")), "got: {err}");
     }
 
     #[test]

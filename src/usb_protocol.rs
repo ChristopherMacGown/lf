@@ -4,10 +4,10 @@ use crate::error::{Error, Result};
 use rusb::{Context, DeviceHandle, UsbContext};
 use std::time::Duration;
 
-const ROCKCHIP_VID: u16 = 0x2207;
+pub const ROCKCHIP_VID: u16 = 0x2207;
 const TIMEOUT: Duration = Duration::from_millis(2000);
 const MAX_BULK_CHUNK: usize = 131_072; // 128 KB
-const MAX_LBA_SECTORS: u16 = 16384; // 8 MiB per raw command
+pub const MAX_LBA_SECTORS: u16 = 16384; // 8 MiB per raw command
 
 const CBW_SIGNATURE: u32 = 0x55_534_243; // "USBC"
 const CSW_SIGNATURE: u32 = 0x55_534_253; // "USBS"
@@ -138,11 +138,11 @@ impl DeviceCtx {
         if self.handle.kernel_driver_active(0).unwrap_or(false) {
             self.handle
                 .detach_kernel_driver(0)
-                .map_err(|e| format!("Failed to detach kernel driver: {e}"))?;
+                .map_err(|e| Error::Device(format!("Failed to detach kernel driver: {e}")))?;
         }
         self.handle
             .claim_interface(0)
-            .map_err(|e| format!("Failed to claim interface 0: {e}"))?;
+            .map_err(|e| Error::Device(format!("Failed to claim interface 0: {e}")))?;
         Ok(())
     }
 
@@ -163,7 +163,7 @@ impl DeviceCtx {
                     // Retry once
                     self.handle
                         .write_bulk(self.epout, &data[offset..offset + chunk], TIMEOUT)
-                        .map_err(|e| format!("Bulk send failed at offset {offset} after retry: {e}"))?
+                        .map_err(|e| Error::Protocol(format!("Bulk send failed at offset {offset} after retry: {e}")))?
                 }
                 Err(e) => return Err(Error::Protocol(format!("Bulk send failed at offset {offset}: {e}"))),
             };
@@ -191,7 +191,7 @@ impl DeviceCtx {
                     // Retry once on first read
                     self.handle
                         .read_bulk(self.epin, &mut buf[offset..], TIMEOUT)
-                        .map_err(|e| format!("Bulk recv failed at offset {offset} after retry: {e}"))?
+                        .map_err(|e| Error::Protocol(format!("Bulk recv failed at offset {offset} after retry: {e}")))?
                 }
                 Err(e) => return Err(Error::Protocol(format!("Bulk recv failed at offset {offset}: {e}"))),
             };
@@ -250,6 +250,15 @@ impl DeviceCtx {
         let tag = gen_tag();
         let cbw = build_cbw(tag, 11, FLAG_IN, 6, 0x1a, 0x00, 0, 0);
         let data = self.execute_read(&cbw, tag, 512)?;
+
+        // Validate minimum expected size
+        if data.len() < 11 {
+            return Err(Error::Protocol(format!(
+                "Flash info response too short: got {} bytes, expected 11",
+                data.len()
+            )));
+        }
+
         Ok(FlashInfo {
             sector_total: u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
             block_size: u16::from_le_bytes([data[4], data[5]]),
@@ -265,6 +274,14 @@ impl DeviceCtx {
         let tag = gen_tag();
         let cbw = build_cbw(tag, 8, FLAG_IN, 6, 0xaa, 0x00, 0, 0);
         let data = self.execute_read(&cbw, tag, 8)?;
+
+        if data.len() < 8 {
+            return Err(Error::Protocol(format!(
+                "Capability response too short: got {} bytes, expected 8",
+                data.len()
+            )));
+        }
+
         let mut cap = [0u8; 8];
         cap.copy_from_slice(&data[..8]);
         Ok(cap)
@@ -421,7 +438,7 @@ impl DeviceCtx {
             let n = self
                 .handle
                 .write_control(0x40, 0x0C, 0x0000, code, &buf[total..total + chunk], ctrl_timeout)
-                .map_err(|e| format!("Control transfer failed at offset {total}: {e}"))?;
+                .map_err(|e| Error::Protocol(format!("Control transfer failed at offset {total}: {e}")))?;
             if n != chunk {
                 return Err(Error::Protocol(format!(
                     "Control transfer short write at offset {total}: wrote {n}/{chunk}"
@@ -433,7 +450,7 @@ impl DeviceCtx {
         if pend {
             self.handle
                 .write_control(0x40, 0x0C, 0x0000, code, &[0x00], ctrl_timeout)
-                .map_err(|e| format!("Control transfer trailing byte failed: {e}"))?;
+                .map_err(|e| Error::Protocol(format!("Control transfer trailing byte failed: {e}")))?;
         }
 
         Ok(())
@@ -561,12 +578,12 @@ pub fn usb_path<C: rusb::UsbContext>(device: &rusb::Device<C>) -> String {
 }
 
 pub fn list_devices() -> Result<Vec<DeviceInfo>> {
-    let ctx = Context::new().map_err(|e| format!("Failed to init libusb: {e}"))?;
+    let ctx = Context::new().map_err(|e| Error::Device(format!("Failed to init libusb: {e}")))?;
     let mut devices = Vec::new();
 
     for device in ctx
         .devices()
-        .map_err(|e| format!("Failed to list USB devices: {e}"))?
+        .map_err(|e| Error::Device(format!("Failed to list USB devices: {e}")))?
         .iter()
     {
         let Ok(desc) = device.device_descriptor() else { continue };
@@ -642,10 +659,10 @@ pub fn open_device(
     path_filter: Option<&str>,
     serial_filter: Option<&str>,
 ) -> Result<DeviceCtx> {
-    let ctx = Context::new().map_err(|e| format!("Failed to init libusb: {e}"))?;
+    let ctx = Context::new().map_err(|e| Error::Device(format!("Failed to init libusb: {e}")))?;
     let devices = ctx
         .devices()
-        .map_err(|e| format!("Failed to list USB devices: {e}"))?;
+        .map_err(|e| Error::Device(format!("Failed to list USB devices: {e}")))?;
 
     // When a serial prefix is given, resolve it to a unique device first.
     // This mirrors jj-style shortest-unique-prefix matching.
@@ -711,12 +728,12 @@ pub fn open_device(
 
         let handle = device
             .open()
-            .map_err(|e| format!("Failed to open device: {e}"))?;
+            .map_err(|e| Error::Device(format!("Failed to open device: {e}")))?;
 
         // Find bulk endpoints
         let config = device
             .active_config_descriptor()
-            .map_err(|e| format!("Failed to get config descriptor: {e}"))?;
+            .map_err(|e| Error::Device(format!("Failed to get config descriptor: {e}")))?;
 
         let mut epin: Option<u8> = None;
         let mut epout: Option<u8> = None;
@@ -735,8 +752,8 @@ pub fn open_device(
             }
         }
 
-        let epin = epin.ok_or("No bulk IN endpoint found")?;
-        let epout = epout.ok_or("No bulk OUT endpoint found")?;
+        let epin = epin.ok_or_else(|| Error::Device("No bulk IN endpoint found".to_string()))?;
+        let epout = epout.ok_or_else(|| Error::Device("No bulk OUT endpoint found".to_string()))?;
 
         // Detect maskrom vs loader mode.
         // bcdUSB bit 0 is unreliable on some chips (e.g. RV1106 always reports 0x0200).

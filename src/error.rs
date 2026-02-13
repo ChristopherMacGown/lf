@@ -68,18 +68,5 @@ impl From<std::array::TryFromSliceError> for Error {
     }
 }
 
-// Allow converting from String for backward compatibility during migration
-impl From<String> for Error {
-    fn from(s: String) -> Self {
-        Self::Protocol(s)
-    }
-}
-
-impl From<&str> for Error {
-    fn from(s: &str) -> Self {
-        Self::Protocol(s.to_string())
-    }
-}
-
 /// Crate-wide Result type
 pub type Result<T> = std::result::Result<T, Error>;

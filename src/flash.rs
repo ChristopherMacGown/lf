@@ -3,10 +3,8 @@
 use crate::error::{Error, Result};
 
 use crate::firmware::{Firmware, FirmwareEntry};
-use crate::usb_protocol::{DeviceCtx, FlashInfo};
+use crate::usb_protocol::{DeviceCtx, FlashInfo, MAX_LBA_SECTORS};
 use std::io::{self, Write};
-
-const MAX_LBA_SECTORS: u32 = 16384;
 
 fn print_progress(name: &str, written: u32, total: u32) {
     #[allow(clippy::cast_possible_truncation)] // Safe: percentage calculation yields 0-100
@@ -54,7 +52,7 @@ fn write_partition(
     let sector_count = (entry.data_size as usize).div_ceil(512) as u32;
 
     // Build sector-aligned buffer (zero-padded)
-    let data = fw.entry_data(entry);
+    let data = fw.entry_data(entry)?;
     let mut buf = vec![0u8; sector_count as usize * 512];
     buf[..data.len()].copy_from_slice(data);
 
@@ -64,7 +62,7 @@ fn write_partition(
     let mut offset = 0usize;
     while written < sector_count {
         #[allow(clippy::cast_possible_truncation)] // Safe: min with MAX_LBA_SECTORS (16384) which fits in u16
-        let n = std::cmp::min(MAX_LBA_SECTORS, sector_count - written) as u16;
+        let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), sector_count - written) as u16;
         let byte_len = n as usize * 512;
         dev.write_lba_raw(addr, n, &buf[offset..offset + byte_len])?;
         written += u32::from(n);

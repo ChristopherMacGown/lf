@@ -36,7 +36,7 @@ pub fn build_ubifs(
         .arg("-v")                                      // Verbose
         .arg("-o").arg(output_path)                     // Output file
         .output()
-        .map_err(|e| format!("Failed to execute mkfs.ubifs: {e}\nMake sure mtd-utils is installed"))?;
+        .map_err(|e| Error::Build(format!("Failed to execute mkfs.ubifs: {e}\nMake sure mtd-utils is installed")))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -70,7 +70,7 @@ pub fn build_ubi(
     );
 
     fs::write(&ubinize_cfg, config)
-        .map_err(|e| format!("Failed to write ubinize config: {e}"))?;
+        .map_err(|e| Error::Build(format!("Failed to write ubinize config: {e}")))?;
 
     // Call ubinize
     let output = Command::new("ubinize")
@@ -80,7 +80,7 @@ pub fn build_ubi(
         .arg("-v")
         .arg(&ubinize_cfg)
         .output()
-        .map_err(|e| format!("Failed to execute ubinize: {e}\nMake sure mtd-utils is installed"))?;
+        .map_err(|e| Error::Build(format!("Failed to execute ubinize: {e}\nMake sure mtd-utils is installed")))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -96,7 +96,7 @@ pub fn build_ubi(
 /// Extract tarball to temporary directory
 pub fn extract_tarball(tarball: &Path, dest_dir: &Path) -> Result<()> {
     fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("Failed to create extraction directory: {e}"))?;
+        .map_err(|e| Error::Build(format!("Failed to create extraction directory: {e}")))?;
 
     let output = Command::new("tar")
         .arg("-xzf")
@@ -104,7 +104,7 @@ pub fn extract_tarball(tarball: &Path, dest_dir: &Path) -> Result<()> {
         .arg("-C")
         .arg(dest_dir)
         .output()
-        .map_err(|e| format!("Failed to execute tar: {e}"))?;
+        .map_err(|e| Error::Build(format!("Failed to execute tar: {e}")))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -137,7 +137,7 @@ pub fn build_rootfs_img(
 
     // Create temp directory
     fs::create_dir_all(&temp_dir)
-        .map_err(|e| format!("Failed to create temp directory: {e}"))?;
+        .map_err(|e| Error::Build(format!("Failed to create temp directory: {e}")))?;
 
     // Extract or use source directory
     let source_dir = if source.extension().and_then(|s| s.to_str()) == Some("gz")

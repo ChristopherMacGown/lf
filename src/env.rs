@@ -112,7 +112,7 @@ pub fn build_env_img(
     let temp_dir = std::env::temp_dir();
     let env_txt_path = temp_dir.join("lf_env.txt");
     fs::write(&env_txt_path, env_txt_content)
-        .map_err(|e| format!("Failed to write env.txt: {e}"))?;
+        .map_err(|e| Error::Build(format!("Failed to write env.txt: {e}")))?;
 
     // Call mkenvimage
     let output = Command::new("mkenvimage")
@@ -122,7 +122,7 @@ pub fn build_env_img(
         .arg(output_path)
         .arg(&env_txt_path)
         .output()
-        .map_err(|e| format!("Failed to execute mkenvimage: {e}\nMake sure u-boot-tools is installed"))?;
+        .map_err(|e| Error::Build(format!("Failed to execute mkenvimage: {e}\nMake sure u-boot-tools is installed")))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

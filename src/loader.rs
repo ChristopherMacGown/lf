@@ -30,7 +30,7 @@ pub struct RkbootEntry {
 /// Parse RKBOOT .ini file
 pub fn parse_rkboot(path: &Path) -> Result<RkbootConfig> {
     let content = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read RKBOOT file: {e}"))?;
+        .map_err(|e| Error::Build(format!("Failed to read RKBOOT file: {e}")))?;
 
     let mut chip_name = String::new();
     let mut version_major = 1;
@@ -291,7 +291,7 @@ pub fn build_download_bin(
     for entry in &config.code471_entries {
         let path = rkbin_base.join(&entry.path);
         let data = fs::read(&path)
-            .map_err(|e| format!("Failed to read CODE471 {}: {e}", entry.path))?;
+            .map_err(|e| Error::Build(format!("Failed to read CODE471 {}: {e}", entry.path)))?;
         code471_data.push((data, entry.sleep));
     }
 
@@ -299,7 +299,7 @@ pub fn build_download_bin(
     for entry in &config.code472_entries {
         let path = rkbin_base.join(&entry.path);
         let data = fs::read(&path)
-            .map_err(|e| format!("Failed to read CODE472 {}: {e}", entry.path))?;
+            .map_err(|e| Error::Build(format!("Failed to read CODE472 {}: {e}", entry.path)))?;
         code472_data.push((data, entry.sleep));
     }
 
@@ -307,7 +307,7 @@ pub fn build_download_bin(
     for entry in &config.loader_entries {
         let path = rkbin_base.join(&entry.path);
         let data = fs::read(&path)
-            .map_err(|e| format!("Failed to read LOADER {}: {e}", entry.path))?;
+            .map_err(|e| Error::Build(format!("Failed to read LOADER {}: {e}", entry.path)))?;
         loader_data.push((data, entry.sleep));
     }
 

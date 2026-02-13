@@ -298,7 +298,7 @@ mod tests {
         let mut data = vec![0u8; RKFW_HEADER_SIZE];
         data[0..4].copy_from_slice(b"RKFW");
         data[0x19..0x1D].copy_from_slice(&(RKFW_HEADER_SIZE as u32).to_le_bytes());
-        data[0x1D..0x21].copy_from_slice(&999999u32.to_le_bytes()); // boot_size way too big
+        data[0x1D..0x21].copy_from_slice(&999_999u32.to_le_bytes()); // boot_size way too big
         let err = parse_firmware_data(data).err().expect("unwrap");
         assert!(matches!(err, Error::Firmware(ref msg) if msg.contains("boot")), "got: {err}");
     }

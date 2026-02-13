@@ -6,11 +6,11 @@ use std::time::Duration;
 
 const ROCKCHIP_VID: u16 = 0x2207;
 const TIMEOUT: Duration = Duration::from_millis(2000);
-const MAX_BULK_CHUNK: usize = 131072; // 128 KB
+const MAX_BULK_CHUNK: usize = 131_072; // 128 KB
 const MAX_LBA_SECTORS: u16 = 16384; // 8 MiB per raw command
 
-const CBW_SIGNATURE: u32 = 0x55534243; // "USBC"
-const CSW_SIGNATURE: u32 = 0x55534253; // "USBS"
+const CBW_SIGNATURE: u32 = 0x55_534_243; // "USBC"
+const CSW_SIGNATURE: u32 = 0x55_534_253; // "USBS"
 
 const FLAG_IN: u8 = 0x80;
 const FLAG_OUT: u8 = 0x00;
@@ -438,7 +438,7 @@ impl DeviceCtx {
         }
 
         let tag = u32::from_le_bytes([boot_data[0], boot_data[1], boot_data[2], boot_data[3]]);
-        if tag != 0x2052444C && tag != 0x544F4F42 {
+        if tag != 0x20_52444C && tag != 0x54_4F4F42 {
             return Err(Error::Protocol(format!(
                 "Invalid boot header tag: 0x{tag:08x} (expected LDR or BOOT)"
             )));
@@ -809,19 +809,19 @@ mod tests {
 
     #[test]
     fn cbw_signature_and_tag() {
-        let cbw = build_cbw(0xDEADBEEF, 512, FLAG_IN, 6, 0x14, 0x00, 0x1000, 1);
+        let cbw = build_cbw(0xDE_ADBEEF, 512, FLAG_IN, 6, 0x14, 0x00, 0x1000, 1);
         assert_eq!(cbw.len(), 31);
         // Signature: big-endian "USBC"
-        assert_eq!(&cbw[0..4], &0x55534243u32.to_be_bytes());
+        assert_eq!(&cbw[0..4], &0x55_534_243u32.to_be_bytes());
         // Tag: big-endian
-        assert_eq!(&cbw[4..8], &0xDEADBEEFu32.to_be_bytes());
+        assert_eq!(&cbw[4..8], &0xDE_ADBEEFu32.to_be_bytes());
     }
 
     #[test]
     fn cbw_data_length_little_endian() {
-        let cbw = build_cbw(1, 0x00020000, FLAG_OUT, 10, 0x15, 0x00, 0, 256);
+        let cbw = build_cbw(1, 0x00_020_000, FLAG_OUT, 10, 0x15, 0x00, 0, 256);
         // data_len at bytes 8..12 is little-endian
-        assert_eq!(&cbw[8..12], &0x00020000u32.to_le_bytes());
+        assert_eq!(&cbw[8..12], &0x00_020_000u32.to_le_bytes());
     }
 
     #[test]
@@ -836,8 +836,8 @@ mod tests {
 
     #[test]
     fn cbw_address_big_endian() {
-        let cbw = build_cbw(1, 0, FLAG_IN, 10, 0x14, 0x00, 0x12345678, 0x0100);
-        assert_eq!(&cbw[0x11..0x15], &0x12345678u32.to_be_bytes());
+        let cbw = build_cbw(1, 0, FLAG_IN, 10, 0x14, 0x00, 0x12_345_678, 0x0100);
+        assert_eq!(&cbw[0x11..0x15], &0x12_345_678u32.to_be_bytes());
         assert_eq!(&cbw[0x16..0x18], &0x0100u16.to_be_bytes());
     }
 
@@ -845,9 +845,9 @@ mod tests {
     fn csw_parse_valid() {
         let mut buf = [0u8; 13];
         buf[0..4].copy_from_slice(&CSW_SIGNATURE.to_be_bytes());
-        buf[4..8].copy_from_slice(&0xAABBCCDDu32.to_be_bytes());
+        buf[4..8].copy_from_slice(&0xAA_BBCCDDu32.to_be_bytes());
         buf[0x0C] = 0; // status OK
-        assert_eq!(parse_csw(&buf, 0xAABBCCDD).expect("unwrap"), 0);
+        assert_eq!(parse_csw(&buf, 0xAA_BBCCDD).expect("unwrap"), 0);
     }
 
     #[test]
@@ -862,7 +862,7 @@ mod tests {
     #[test]
     fn csw_bad_signature() {
         let mut buf = [0u8; 13];
-        buf[0..4].copy_from_slice(&0x00000000u32.to_be_bytes());
+        buf[0..4].copy_from_slice(&0x00_000_000u32.to_be_bytes());
         buf[4..8].copy_from_slice(&1u32.to_be_bytes());
         let err = parse_csw(&buf, 1).unwrap_err();
         assert!(matches!(err, Error::Protocol(ref msg) if msg.contains("bad CSW signature")), "got: {err}");

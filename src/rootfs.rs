@@ -8,8 +8,8 @@ use std::path::Path;
 use std::process::Command;
 
 const NAND_PAGE_SIZE: u32 = 2048;
-const NAND_ERASE_BLOCK_SIZE: u32 = 131072; // 128 KB
-const NAND_LEB_SIZE: u32 = NAND_ERASE_BLOCK_SIZE - 2 * NAND_PAGE_SIZE; // 126976
+const NAND_ERASE_BLOCK_SIZE: u32 = 131_072; // 128 KB
+const NAND_LEB_SIZE: u32 = NAND_ERASE_BLOCK_SIZE - 2 * NAND_PAGE_SIZE; // 126_976
 
 /// Get max LEB count for rootfs partition based on device
 const fn get_rootfs_max_leb_count(profile: &DeviceProfile) -> u32 {
@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn nand_constants() {
         assert_eq!(NAND_PAGE_SIZE, 2048);
-        assert_eq!(NAND_ERASE_BLOCK_SIZE, 131072);
-        assert_eq!(NAND_LEB_SIZE, 126976);
+        assert_eq!(NAND_ERASE_BLOCK_SIZE, 131_072);
+        assert_eq!(NAND_LEB_SIZE, 126_976);
     }
 }

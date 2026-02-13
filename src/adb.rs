@@ -59,7 +59,7 @@ impl AdbMsg {
             arg1,
             data_length: data.len() as u32,
             data_checksum: checksum,
-            magic: command ^ 0xFFFFFFFF,
+            magic: command ^ 0xFF_FFFFFF,
         }
     }
 
@@ -86,7 +86,7 @@ impl AdbMsg {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.command ^ self.magic != 0xFFFFFFFF {
+        if self.command ^ self.magic != 0xFF_FFFFFF {
             return Err(Error::Protocol(format!(
                 "ADB message magic mismatch: cmd=0x{:08x} magic=0x{:08x}",
                 self.command, self.magic
@@ -643,14 +643,14 @@ mod tests {
     #[test]
     fn adb_msg_serialize_roundtrip() {
         let data = b"hello";
-        let msg = AdbMsg::new(A_CNXN, 0x01000000, 4096, data);
+        let msg = AdbMsg::new(A_CNXN, 0x01_000_000, 4096, data);
         let buf = msg.serialize();
         let parsed = AdbMsg::parse(&buf);
         assert_eq!(parsed.command, A_CNXN);
-        assert_eq!(parsed.arg0, 0x01000000);
+        assert_eq!(parsed.arg0, 0x01_000_000);
         assert_eq!(parsed.arg1, 4096);
         assert_eq!(parsed.data_length, 5);
-        assert_eq!(parsed.magic, A_CNXN ^ 0xFFFFFFFF);
+        assert_eq!(parsed.magic, A_CNXN ^ 0xFF_FFFFFF);
         parsed.validate().expect("CNXN message should pass validation");
     }
 
@@ -688,6 +688,6 @@ mod tests {
         assert_eq!(AdbMsg::new(A_OKAY, 0, 0, &[]).cmd_name(), "OKAY");
         assert_eq!(AdbMsg::new(A_CLSE, 0, 0, &[]).cmd_name(), "CLSE");
         assert_eq!(AdbMsg::new(A_WRTE, 0, 0, &[]).cmd_name(), "WRTE");
-        assert_eq!(AdbMsg::new(0x12345678, 0, 0, &[]).cmd_name(), "????");
+        assert_eq!(AdbMsg::new(0x12_345_678, 0, 0, &[]).cmd_name(), "????");
     }
 }

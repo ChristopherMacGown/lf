@@ -33,7 +33,7 @@ nursery = { level = "warn", priority = -1 }
 style = { level = "deny", priority = -1 }
 
 format_collect = "deny"
-unreadable_literals = "deny"
+unreadable_literal = "deny"
 needless_pass_by_ref_mut = "deny"
 needless_pass_by_value = "deny"
 expect_used = "deny"

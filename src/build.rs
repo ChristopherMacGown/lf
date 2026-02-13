@@ -234,15 +234,15 @@ pub fn build_firmware_from_package(
 
     // Default offsets if no device profile provided (RV1106 SPI-NAND layout)
     let default_offsets: std::collections::HashMap<String, u32> = [
-        ("parameter".to_string(), 0x00000000),
-        ("env".to_string(), 0x00000000),
-        ("idblock".to_string(), 0x00000200),
-        ("uboot".to_string(), 0x00000400),
-        ("vnvm".to_string(), 0x00000800),
-        ("boot".to_string(), 0x00000C00),
-        ("oem".to_string(), 0x00002C00),
-        ("userdata".to_string(), 0x00011C00),
-        ("rootfs".to_string(), 0x00016C00),
+        ("parameter".to_string(), 0x00_000_000),
+        ("env".to_string(), 0x00_000_000),
+        ("idblock".to_string(), 0x00_000_200),
+        ("uboot".to_string(), 0x00_000_400),
+        ("vnvm".to_string(), 0x00_000_800),
+        ("boot".to_string(), 0x00_000C00),
+        ("oem".to_string(), 0x00_002C00),
+        ("userdata".to_string(), 0x00_011C00),
+        ("rootfs".to_string(), 0x00_016C00),
     ]
     .iter()
     .cloned()
@@ -255,7 +255,7 @@ pub fn build_firmware_from_package(
         let flash_offset = offsets
             .get(&entry.name)
             .copied()
-            .unwrap_or(0xFFFFFFFF); // 0xFFFFFFFF means "don't flash this"
+            .unwrap_or(0xFF_FFFFFF); // 0xFF_FFFFFF means "don't flash this"
 
         rkaf_entries.push((
             entry.name.clone(),
@@ -270,7 +270,7 @@ pub fn build_firmware_from_package(
             .get("parameter")
             .or_else(|| offsets.get("env"))
             .copied()
-            .unwrap_or(0x00000000);
+            .unwrap_or(0x00_000_000);
 
         rkaf_entries.insert(0, (
             param.name.clone(),

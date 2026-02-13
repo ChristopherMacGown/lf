@@ -40,37 +40,37 @@ pub struct DeviceProfile {
 
 // RV1106 SPI-NAND partition layout (256 MB flash)
 const RV1106_NAND_PARTITIONS: &[PartitionLayout] = &[
-    PartitionLayout { name: "env", sector_offset: 0x00000000 },
-    PartitionLayout { name: "idblock", sector_offset: 0x00000200 },
-    PartitionLayout { name: "uboot", sector_offset: 0x00000400 },
-    PartitionLayout { name: "vnvm", sector_offset: 0x00000800 },
-    PartitionLayout { name: "boot", sector_offset: 0x00000C00 },
-    PartitionLayout { name: "oem", sector_offset: 0x00002C00 },
-    PartitionLayout { name: "userdata", sector_offset: 0x00011C00 },
-    PartitionLayout { name: "rootfs", sector_offset: 0x00016C00 },
+    PartitionLayout { name: "env", sector_offset: 0x00_000_000 },
+    PartitionLayout { name: "idblock", sector_offset: 0x00_000_200 },
+    PartitionLayout { name: "uboot", sector_offset: 0x00_000_400 },
+    PartitionLayout { name: "vnvm", sector_offset: 0x00_000_800 },
+    PartitionLayout { name: "boot", sector_offset: 0x00_000C00 },
+    PartitionLayout { name: "oem", sector_offset: 0x00_002C00 },
+    PartitionLayout { name: "userdata", sector_offset: 0x00_011C00 },
+    PartitionLayout { name: "rootfs", sector_offset: 0x00_016C00 },
 ];
 
 // RV1103 SPI-NAND partition layout (128 MB flash)
 const RV1103_NAND_PARTITIONS: &[PartitionLayout] = &[
-    PartitionLayout { name: "env", sector_offset: 0x00000000 },
-    PartitionLayout { name: "idblock", sector_offset: 0x00000200 },
-    PartitionLayout { name: "uboot", sector_offset: 0x00000400 },
-    PartitionLayout { name: "vnvm", sector_offset: 0x00000800 },
-    PartitionLayout { name: "boot", sector_offset: 0x00000C00 },
-    PartitionLayout { name: "oem", sector_offset: 0x00002C00 },
-    PartitionLayout { name: "userdata", sector_offset: 0x00011C00 },
-    PartitionLayout { name: "rootfs", sector_offset: 0x00014C00 },
+    PartitionLayout { name: "env", sector_offset: 0x00_000_000 },
+    PartitionLayout { name: "idblock", sector_offset: 0x00_000_200 },
+    PartitionLayout { name: "uboot", sector_offset: 0x00_000_400 },
+    PartitionLayout { name: "vnvm", sector_offset: 0x00_000_800 },
+    PartitionLayout { name: "boot", sector_offset: 0x00_000C00 },
+    PartitionLayout { name: "oem", sector_offset: 0x00_002C00 },
+    PartitionLayout { name: "userdata", sector_offset: 0x00_011C00 },
+    PartitionLayout { name: "rootfs", sector_offset: 0x00_014C00 },
 ];
 
 // SD Card partition layout (common for both SoCs)
 const SDCARD_PARTITIONS: &[PartitionLayout] = &[
-    PartitionLayout { name: "env", sector_offset: 0x00000000 },
-    PartitionLayout { name: "idblock", sector_offset: 0x00000040 },
-    PartitionLayout { name: "uboot", sector_offset: 0x00000440 },
-    PartitionLayout { name: "boot", sector_offset: 0x00000840 },
-    PartitionLayout { name: "oem", sector_offset: 0x00010840 },
-    PartitionLayout { name: "userdata", sector_offset: 0x00110840 },
-    PartitionLayout { name: "rootfs", sector_offset: 0x00190840 },
+    PartitionLayout { name: "env", sector_offset: 0x00_000_000 },
+    PartitionLayout { name: "idblock", sector_offset: 0x00_000_040 },
+    PartitionLayout { name: "uboot", sector_offset: 0x00_000_440 },
+    PartitionLayout { name: "boot", sector_offset: 0x00_000_840 },
+    PartitionLayout { name: "oem", sector_offset: 0x00_010_840 },
+    PartitionLayout { name: "userdata", sector_offset: 0x00_110_840 },
+    PartitionLayout { name: "rootfs", sector_offset: 0x00_190_840 },
 ];
 
 pub const DEVICES: &[DeviceProfile] = &[
@@ -276,8 +276,8 @@ mod tests {
         assert_eq!(dev.flash_mb, Some(256));
 
         let pmap = partition_map(dev);
-        assert_eq!(pmap.get("rootfs"), Some(&0x00016C00));
-        assert_eq!(pmap.get("boot"), Some(&0x00000C00));
+        assert_eq!(pmap.get("rootfs"), Some(&0x00_016C00));
+        assert_eq!(pmap.get("boot"), Some(&0x00_000C00));
     }
 
     #[test]
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(dev.flash_mb, Some(128));
 
         let pmap = partition_map(dev);
-        assert_eq!(pmap.get("rootfs"), Some(&0x00014C00));
+        assert_eq!(pmap.get("rootfs"), Some(&0x00_014C00));
     }
 
     #[test]

@@ -60,9 +60,9 @@ pub fn generate_env_txt(
                 ("idblock", 512),     // 512 KB @ 32K
                 ("uboot", 512),       // 512 KB
                 ("boot", 32768),      // 32 MB
-                ("oem", 524288),      // 512 MB
-                ("userdata", 262144), // 256 MB
-                ("rootfs", 6291456),  // 6 GB
+                ("oem", 524_288),      // 512 MB
+                ("userdata", 262_144), // 256 MB
+                ("rootfs", 6_291_456),  // 6 GB
             ];
 
             let mut parts = Vec::new();

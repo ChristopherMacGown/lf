@@ -267,8 +267,7 @@ pub fn build_rootfs_docker(
 
     // Map architecture to Docker platform
     let platform = match config.arch.as_deref().unwrap_or("armv7") {
-        "armv7" | "arm" => "linux/arm/v7",
-        "armhf" => "linux/arm/v7",
+        "armv7" | "arm" | "armhf" => "linux/arm/v7",
         "arm64" | "aarch64" => "linux/arm64",
         arch => arch, // Pass through for other architectures
     };

@@ -9,6 +9,7 @@ use std::io::{self, Write};
 const MAX_LBA_SECTORS: u32 = 16384;
 
 fn print_progress(name: &str, written: u32, total: u32) {
+    #[allow(clippy::cast_possible_truncation)] // Safe: percentage calculation yields 0-100
     let pct = if total == 0 {
         100
     } else {
@@ -49,6 +50,7 @@ fn write_partition(
         }
     }
 
+    #[allow(clippy::cast_possible_truncation)] // Safe: entry.data_size is u32, max 4GB / 512 = 8M sectors fits in u32
     let sector_count = (entry.data_size as usize).div_ceil(512) as u32;
 
     // Build sector-aligned buffer (zero-padded)
@@ -61,6 +63,7 @@ fn write_partition(
     let mut addr = entry.flash_offset;
     let mut offset = 0usize;
     while written < sector_count {
+        #[allow(clippy::cast_possible_truncation)] // Safe: min with MAX_LBA_SECTORS (16384) which fits in u16
         let n = std::cmp::min(MAX_LBA_SECTORS, sector_count - written) as u16;
         let byte_len = n as usize * 512;
         dev.write_lba_raw(addr, n, &buf[offset..offset + byte_len])?;

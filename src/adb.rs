@@ -53,6 +53,7 @@ struct AdbMsg {
 impl AdbMsg {
     fn new(command: u32, arg0: u32, arg1: u32, data: &[u8]) -> Self {
         let checksum = data.iter().fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)));
+        #[allow(clippy::cast_possible_truncation)] // Safe: ADB protocol limits payload to MAX_PAYLOAD (4096)
         Self {
             command,
             arg0,
@@ -333,6 +334,7 @@ impl AdbConn {
         let path_mode = format!("{remote_path},0755");
         let mut send_req = Vec::with_capacity(8 + path_mode.len());
         send_req.extend_from_slice(b"SEND");
+        #[allow(clippy::cast_possible_truncation)] // Safe: path_mode is a file path string, max few KB
         send_req.extend_from_slice(&(path_mode.len() as u32).to_le_bytes());
         send_req.extend_from_slice(path_mode.as_bytes());
         self.sync_wrte(&send_req, local_id, remote_id, deadline)?;
@@ -348,6 +350,7 @@ impl AdbConn {
             let chunk = &data[offset..end];
             let mut data_msg = Vec::with_capacity(8 + chunk.len());
             data_msg.extend_from_slice(b"DATA");
+            #[allow(clippy::cast_possible_truncation)] // Safe: chunk bounded by MAX_PAYLOAD - 8 (4088 bytes)
             data_msg.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
             data_msg.extend_from_slice(chunk);
             self.sync_wrte(&data_msg, local_id, remote_id, deadline)?;

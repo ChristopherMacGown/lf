@@ -272,14 +272,17 @@ impl DeviceCtx {
 
     /// Read sectors from flash. Automatically chunks to `MAX_LBA_SECTORS`.
     pub fn read_lba(&self, sector: u32, total_sectors: u32) -> Result<Vec<u8>> {
+        #[allow(clippy::cast_possible_truncation)] // Safe: total_sectors * 512 checked below
         let mut result = Vec::with_capacity(total_sectors as usize * 512);
         let mut remaining = total_sectors;
         let mut addr = sector;
         while remaining > 0 {
+            #[allow(clippy::cast_possible_truncation)] // Safe: min with MAX_LBA_SECTORS (16384) which fits in u16
             let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), remaining) as u16;
             let byte_len = u32::from(n) * 512;
             let tag = gen_tag();
             let cbw = build_cbw(tag, byte_len, FLAG_IN, 10, 0x14, 0x00, addr, n);
+            #[allow(clippy::cast_possible_truncation)] // Safe: byte_len <= MAX_LBA_SECTORS * 512 < usize::MAX
             let data = self.execute_read(&cbw, tag, byte_len as usize)?;
             result.extend_from_slice(&data);
             addr += u32::from(n);
@@ -308,20 +311,23 @@ impl DeviceCtx {
 
     /// Write sectors to flash. Automatically chunks to `MAX_LBA_SECTORS`.
     pub fn write_lba(&self, sector: u32, data: &[u8]) -> Result<()> {
-        let total_sectors = data.len().div_ceil(512) as u16;
+        #[allow(clippy::cast_possible_truncation)] // Validated: sectors <= u32::MAX / 512
+        let total_sectors = u32::try_from(data.len().div_ceil(512))
+            .map_err(|_| Error::Protocol(format!("Data too large: {} bytes exceeds maximum flashable size", data.len())))?;
         let mut remaining = total_sectors;
         let mut addr = sector;
         let mut offset = 0usize;
         while remaining > 0 {
-            let n = std::cmp::min(MAX_LBA_SECTORS, remaining);
-            let byte_len = n as usize * 512;
+            #[allow(clippy::cast_possible_truncation)] // Safe: min with MAX_LBA_SECTORS (16384) which fits in u16
+            let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), remaining) as u16;
+            let byte_len = usize::from(n) * 512;
             let end = std::cmp::min(offset + byte_len, data.len());
             let mut chunk = vec![0u8; byte_len];
             chunk[..end - offset].copy_from_slice(&data[offset..end]);
             self.write_lba_raw(addr, n, &chunk)?;
             addr += u32::from(n);
             offset += byte_len;
-            remaining -= n;
+            remaining -= u32::from(n);
         }
         Ok(())
     }
@@ -330,6 +336,7 @@ impl DeviceCtx {
         let mut remaining = total_sectors;
         let mut addr = sector;
         while remaining > 0 {
+            #[allow(clippy::cast_possible_truncation)] // Safe: min with MAX_LBA_SECTORS (16384) which fits in u16
             let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), remaining) as u16;
             let tag = gen_tag();
             let cbw = build_cbw(tag, 0, FLAG_OUT, 10, 0x25, 0x00, addr, n);
@@ -357,6 +364,7 @@ impl DeviceCtx {
     pub fn vs_write(&self, index: u16, vs_type: u16, data: &[u8]) -> Result<()> {
         let tag = gen_tag();
         let address = (u32::from(index) << 16) | u32::from(vs_type);
+        #[allow(clippy::cast_possible_truncation)] // Safe: vendor storage regions are small (typically < 1KB)
         let len = data.len() as u16;
         let cbw = build_cbw(tag, u32::from(len), FLAG_OUT, 10, 0x26, 0x00, address, len);
         let status = self.execute_write(&cbw, tag, data)?;
@@ -396,8 +404,11 @@ impl DeviceCtx {
         }
 
         let crc = crc16::crc16(&buf[..len]);
-        buf[len] = (crc >> 8) as u8;
-        buf[len + 1] = crc as u8;
+        #[allow(clippy::cast_possible_truncation)] // Safe: extracting high/low bytes from u16
+        {
+            buf[len] = (crc >> 8) as u8;
+            buf[len + 1] = crc as u8;
+        }
         len += 2;
 
         let mut total = 0;

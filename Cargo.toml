@@ -40,6 +40,11 @@ expect_used = "deny"
 unwrap_used = "deny"
 large_stack_arrays = "warn"
 
+# restrict
+exhaustive_enums = "warn"
+empty_structs_with_brackets = "deny"
+empty_enum_variants_with_brackets = "deny"
+
 # # Allow some pedantic lints that are too noisy or not applicable
 # must_use_candidate = "allow"
 # missing_errors_doc = "deny"

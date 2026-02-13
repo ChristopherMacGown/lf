@@ -10,6 +10,7 @@ impl Rc4 {
     pub fn new(key: &[u8]) -> Self {
         let mut s = [0u8; 256];
         let mut k = [0u8; 256];
+        #[allow(clippy::cast_possible_truncation)] // Safe: loop bound is 0..256, fits in u8
         for i in 0..256 {
             s[i] = i as u8;
             k[i] = key[i % key.len()];

@@ -164,6 +164,7 @@ fn convert_chip_type(chip_name: &str) -> u32 {
 }
 
 /// Convert integer to BCD (binary-coded decimal)
+#[allow(clippy::cast_possible_truncation)] // Safe: BCD of single digits (0-99) fits in u16
 const fn get_bcd(value: u32) -> u16 {
     let tens = (value / 10) % 10;
     let ones = value % 10;
@@ -201,7 +202,10 @@ fn build_entry(
     let mut entry = [0u8; LDR_ENTRY_SIZE];
 
     // Size (byte 0)
-    entry[0] = LDR_ENTRY_SIZE as u8;
+    #[allow(clippy::cast_possible_truncation)] // Safe: LDR_ENTRY_SIZE is const 57
+    {
+        entry[0] = LDR_ENTRY_SIZE as u8;
+    }
 
     // Type (bytes 1-4)
     entry[1..5].copy_from_slice(&entry_type.to_le_bytes());
@@ -269,6 +273,7 @@ fn boot_crc32(data: &[u8]) -> u32 {
     ];
 
     let mut crc = 0u32;
+    #[allow(clippy::cast_possible_truncation)] // Safe: crc >> 24 extracts top byte, index is u8
     for &byte in data {
         let index = ((crc >> 24) ^ u32::from(byte)) as u8;
         crc = (crc << 8) ^ CRC_TABLE[index as usize];
@@ -348,6 +353,7 @@ pub fn build_download_bin(
 
     // Build header
     buf[0..4].copy_from_slice(b"BOOT");
+    #[allow(clippy::cast_possible_truncation)] // Safe: LDR_HEADER_SIZE is const 102
     buf[4..6].copy_from_slice(&(LDR_HEADER_SIZE as u16).to_le_bytes());
 
     // Version (BCD)
@@ -359,6 +365,7 @@ pub fn build_download_bin(
     buf[10..14].copy_from_slice(&0x0103_0000u32.to_le_bytes());
 
     // Release time
+    #[allow(clippy::cast_possible_truncation)] // Safe: date/time components are small values
     let now = jiff::Zoned::now();
     buf[14..16].copy_from_slice(&(now.year() as u16).to_le_bytes());
     buf[16] = now.month() as u8;
@@ -372,19 +379,22 @@ pub fn build_download_bin(
     buf[21..25].copy_from_slice(&chip_type.to_le_bytes());
 
     // CODE471 info
-    buf[25] = code471_num as u8;
-    buf[26..30].copy_from_slice(&(code471_offset as u32).to_le_bytes());
-    buf[30] = LDR_ENTRY_SIZE as u8;
+    #[allow(clippy::cast_possible_truncation)] // Safe: entry counts < 10, offsets < 1MB, LDR_ENTRY_SIZE is const 57
+    {
+        buf[25] = code471_num as u8;
+        buf[26..30].copy_from_slice(&(code471_offset as u32).to_le_bytes());
+        buf[30] = LDR_ENTRY_SIZE as u8;
 
-    // CODE472 info
-    buf[31] = code472_num as u8;
-    buf[32..36].copy_from_slice(&(code472_offset as u32).to_le_bytes());
-    buf[36] = LDR_ENTRY_SIZE as u8;
+        // CODE472 info
+        buf[31] = code472_num as u8;
+        buf[32..36].copy_from_slice(&(code472_offset as u32).to_le_bytes());
+        buf[36] = LDR_ENTRY_SIZE as u8;
 
-    // LOADER info
-    buf[37] = loader_num as u8;
-    buf[38..42].copy_from_slice(&(loader_offset as u32).to_le_bytes());
-    buf[42] = LDR_ENTRY_SIZE as u8;
+        // LOADER info
+        buf[37] = loader_num as u8;
+        buf[38..42].copy_from_slice(&(loader_offset as u32).to_le_bytes());
+        buf[42] = LDR_ENTRY_SIZE as u8;
+    }
 
     // Sign flag
     buf[43] = 0;
@@ -393,6 +403,7 @@ pub fn build_download_bin(
     buf[44] = 1;
 
     // Build CODE471 entries
+    #[allow(clippy::cast_possible_truncation)] // Safe: loader image offsets and sizes are < 1MB
     for (i, ((data, _), (offset, size, delay))) in
         code471_data.iter().zip(code471_aligned.iter()).enumerate()
     {
@@ -403,6 +414,7 @@ pub fn build_download_bin(
     }
 
     // Build CODE472 entries
+    #[allow(clippy::cast_possible_truncation)] // Safe: loader image offsets and sizes are < 1MB
     for (i, ((data, _), (offset, size, delay))) in
         code472_data.iter().zip(code472_aligned.iter()).enumerate()
     {
@@ -413,6 +425,7 @@ pub fn build_download_bin(
     }
 
     // Build LOADER entries
+    #[allow(clippy::cast_possible_truncation)] // Safe: loader image offsets and sizes are < 1MB
     for (i, ((data, _), (offset, size, delay))) in
         loader_data.iter().zip(loader_aligned.iter()).enumerate()
     {

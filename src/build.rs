@@ -69,7 +69,9 @@ pub fn build_rkaf(
         let data = fs::read(&full_path)
             .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
 
-        data_offsets.push(current_offset as u32);
+        let offset_u32 = u32::try_from(current_offset)
+            .map_err(|_| Error::Build(format!("Firmware too large: total size {} exceeds 4GB maximum", current_offset)))?;
+        data_offsets.push(offset_u32);
         current_offset += data.len();
         partition_data.push(data);
     }
@@ -82,7 +84,8 @@ pub fn build_rkaf(
     buf[0..4].copy_from_slice(b"RKAF");
 
     // data_length field (total size minus the tag)
-    let data_length = (total_size - 4) as u32;
+    let data_length = u32::try_from(total_size - 4)
+        .map_err(|_| Error::Build(format!("Firmware too large: {} bytes exceeds 4GB maximum", total_size)))?;
     buf[0x04..0x08].copy_from_slice(&data_length.to_le_bytes());
 
     // model string (64 bytes max, null-terminated)
@@ -96,6 +99,7 @@ pub fn build_rkaf(
     buf[0x48..0x48 + mfr_len].copy_from_slice(&mfr_bytes[..mfr_len]);
 
     // entry count
+    #[allow(clippy::cast_possible_truncation)] // Safe: firmware images have <100 partitions
     buf[0x88..0x8C].copy_from_slice(&(entries.len() as u32).to_le_bytes());
 
     // Write entry descriptors
@@ -122,7 +126,8 @@ pub fn build_rkaf(
         buf[base + 0x64..base + 0x68].copy_from_slice(&flash_offset.to_le_bytes());
 
         // padded_size and data_size (same for our purposes)
-        let size = partition_data[i].len() as u32;
+        let size = u32::try_from(partition_data[i].len())
+            .map_err(|_| Error::Build(format!("Partition '{}' too large: {} bytes exceeds 4GB maximum", name, partition_data[i].len())))?;
         buf[base + 0x68..base + 0x6C].copy_from_slice(&size.to_le_bytes());
         buf[base + 0x6C..base + 0x70].copy_from_slice(&size.to_le_bytes());
     }
@@ -159,6 +164,7 @@ pub fn build_rkfw(
     buf[0..4].copy_from_slice(b"RKFW");
 
     // header_size (0x04: u16 LE)
+    #[allow(clippy::cast_possible_truncation)] // Safe: RKFW_HEADER_SIZE is const 102
     buf[0x04..0x06].copy_from_slice(&(RKFW_HEADER_SIZE as u16).to_le_bytes());
 
     // version (0x06: u32 LE)
@@ -180,16 +186,23 @@ pub fn build_rkfw(
     buf[0x15..0x19].copy_from_slice(&chip_type.to_le_bytes());
 
     // boot_offset (0x19: u32 LE)
+    #[allow(clippy::cast_possible_truncation)] // Safe: boot_offset is RKFW_HEADER_SIZE (102)
     buf[0x19..0x1D].copy_from_slice(&(boot_offset as u32).to_le_bytes());
 
     // boot_size (0x1D: u32 LE)
-    buf[0x1D..0x21].copy_from_slice(&(boot_data.len() as u32).to_le_bytes());
+    let boot_size = u32::try_from(boot_data.len())
+        .map_err(|_| Error::Build(format!("Boot loader too large: {} bytes exceeds 4GB maximum", boot_data.len())))?;
+    buf[0x1D..0x21].copy_from_slice(&boot_size.to_le_bytes());
 
     // fw_offset (0x21: u32 LE)
-    buf[0x21..0x25].copy_from_slice(&(fw_offset as u32).to_le_bytes());
+    let fw_offset_u32 = u32::try_from(fw_offset)
+        .map_err(|_| Error::Build(format!("Firmware offset too large: {} bytes exceeds 4GB maximum", fw_offset)))?;
+    buf[0x21..0x25].copy_from_slice(&fw_offset_u32.to_le_bytes());
 
     // fw_size (0x25: u32 LE)
-    buf[0x25..0x29].copy_from_slice(&(rkaf_data.len() as u32).to_le_bytes());
+    let fw_size = u32::try_from(rkaf_data.len())
+        .map_err(|_| Error::Build(format!("RKAF data too large: {} bytes exceeds 4GB maximum", rkaf_data.len())))?;
+    buf[0x25..0x29].copy_from_slice(&fw_size.to_le_bytes());
 
     // reserved (0x29..0x66) - already zeroed
 

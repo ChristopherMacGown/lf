@@ -35,7 +35,7 @@ fn write_partition(
     flash_info: &FlashInfo,
 ) -> Result<()> {
     // Check partition fits on flash
-    if entry.flash_offset != 0xFF_FFFFFF {
+    if entry.flash_offset != 0xFFFF_FFFF {
         let available = u64::from(flash_info
             .sector_total
             .saturating_sub(entry.flash_offset))
@@ -113,7 +113,7 @@ fn write_partition(
 }
 
 fn should_write(entry: &FirmwareEntry) -> bool {
-    entry.flash_offset != 0xFF_FFFFFF && entry.data_size != 0 && entry.path != "SELF"
+    entry.flash_offset != 0xFFFF_FFFF && entry.data_size != 0 && entry.path != "SELF"
 }
 
 pub fn upgrade_firmware(dev: &DeviceCtx, fw: &Firmware) -> Result<()> {
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn should_write_skip_marker_offset() {
-        let e = make_entry("skip", "/skip.img", 0xFF_FFFFFF, 1024);
+        let e = make_entry("skip", "/skip.img", 0xFFFF_FFFF, 1024);
         assert!(!should_write(&e));
     }
 
@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn should_write_all_conditions_combined() {
         // SELF path but also skip marker — should still be false
-        let e = make_entry("x", "SELF", 0xFF_FFFFFF, 0);
+        let e = make_entry("x", "SELF", 0xFFFF_FFFF, 0);
         assert!(!should_write(&e));
     }
 }

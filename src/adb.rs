@@ -59,7 +59,7 @@ impl AdbMsg {
             arg1,
             data_length: data.len() as u32,
             data_checksum: checksum,
-            magic: command ^ 0xFF_FFFFFF,
+            magic: command ^ 0xFFFF_FFFF,
         }
     }
 
@@ -86,7 +86,7 @@ impl AdbMsg {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.command ^ self.magic != 0xFF_FFFFFF {
+        if self.command ^ self.magic != 0xFFFF_FFFF {
             return Err(Error::Protocol(format!(
                 "ADB message magic mismatch: cmd=0x{:08x} magic=0x{:08x}",
                 self.command, self.magic
@@ -636,7 +636,7 @@ mod tests {
         assert_eq!(parsed.arg0, 0x01_000_000);
         assert_eq!(parsed.arg1, 4096);
         assert_eq!(parsed.data_length, 5);
-        assert_eq!(parsed.magic, A_CNXN ^ 0xFF_FFFFFF);
+        assert_eq!(parsed.magic, A_CNXN ^ 0xFFFF_FFFF);
         parsed.validate().expect("CNXN message should pass validation");
     }
 

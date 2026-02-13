@@ -9,8 +9,8 @@ const TIMEOUT: Duration = Duration::from_millis(2000);
 const MAX_BULK_CHUNK: usize = 131_072; // 128 KB
 pub const MAX_LBA_SECTORS: u16 = 16384; // 8 MiB per raw command
 
-const CBW_SIGNATURE: u32 = 0x55_534_243; // "USBC"
-const CSW_SIGNATURE: u32 = 0x55_534_253; // "USBS"
+const CBW_SIGNATURE: u32 = 0x5553_4243; // "USBC"
+const CSW_SIGNATURE: u32 = 0x5553_4253; // "USBS"
 
 const FLAG_IN: u8 = 0x80;
 const FLAG_OUT: u8 = 0x00;
@@ -87,8 +87,7 @@ fn build_cbw(
     size: u16,
 ) -> [u8; 31] {
     let mut cbw = [0u8; 31];
-    // signature: big-endian
-    cbw[0..4].copy_from_slice(&CBW_SIGNATURE.to_be_bytes());
+    cbw[0..4].copy_from_slice(b"USBC");  // USB Mass Storage CBW signature
     // tag: big-endian
     cbw[4..8].copy_from_slice(&tag.to_be_bytes());
     // length: LITTLE-endian
@@ -289,7 +288,7 @@ impl DeviceCtx {
 
     /// Read sectors from flash. Automatically chunks to `MAX_LBA_SECTORS`.
     pub fn read_lba(&self, sector: u32, total_sectors: u32) -> Result<Vec<u8>> {
-        #[allow(clippy::cast_possible_truncation)] // Safe: total_sectors * 512 checked below
+        #[allow(clippy::cast_possible_truncation)] // Accepts truncation on platforms with <4GB address space
         let mut result = Vec::with_capacity(total_sectors as usize * 512);
         let mut remaining = total_sectors;
         let mut addr = sector;
@@ -409,6 +408,7 @@ impl DeviceCtx {
         let ctrl_timeout = Duration::from_secs(30);
         let orig_len = data.len();
 
+        // Allocate buffer with extra space: +1 alignment, +2 CRC, +1 pend, +1 margin
         let mut buf = vec![0u8; orig_len + 5];
         buf[..orig_len].copy_from_slice(data);
 
@@ -459,7 +459,7 @@ impl DeviceCtx {
     /// Upload boot loader via USB control transfers (maskrom mode).
     /// Parses the LDR/BOOT header to extract separate 471 and 472 code
     /// entries, then uploads each via vendor request control transfers.
-    /// If ucRc4Flag is set (data is plain), RC4-encrypts before sending.
+    /// Boot data is sent as-is; the maskrom ROM handles decryption internally.
     pub fn maskrom_upload(&self, boot_data: &[u8]) -> Result<()> {
         if boot_data.len() < 102 {
             return Err(Error::Protocol("Boot data too small for LDR header".to_string()));
@@ -828,7 +828,7 @@ mod tests {
         let cbw = build_cbw(0xDE_ADBEEF, 512, FLAG_IN, 6, 0x14, 0x00, 0x1000, 1);
         assert_eq!(cbw.len(), 31);
         // Signature: big-endian "USBC"
-        assert_eq!(&cbw[0..4], &0x55_534_243u32.to_be_bytes());
+        assert_eq!(&cbw[0..4], &0x5553_4243u32.to_be_bytes());
         // Tag: big-endian
         assert_eq!(&cbw[4..8], &0xDE_ADBEEFu32.to_be_bytes());
     }

@@ -265,7 +265,7 @@ pub fn build_firmware_from_package(
         let flash_offset = offsets
             .get(&entry.name)
             .copied()
-            .unwrap_or(0xFF_FFFFFF); // 0xFF_FFFFFF means "don't flash this"
+            .unwrap_or(0xFFFF_FFFF); // 0xFFFF_FFFF means "don't flash this"
 
         rkaf_entries.push((
             entry.name.clone(),

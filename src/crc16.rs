@@ -1,4 +1,4 @@
-// CRC-16 CCITT/XMODEM (for maskrom boot)
+// CRC-16 CCITT-FALSE (init=0xFFFF, poly=0x1021) for maskrom boot
 
 #[rustfmt::skip]
 const TABLE: [u16; 256] = [

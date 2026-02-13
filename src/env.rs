@@ -77,14 +77,20 @@ pub fn generate_env_txt(
     let mut bootargs = Vec::new();
     bootargs.push("console=ttyFIQ0,1500000".to_string());
 
+    // Find rootfs partition index in the layout (default to 7 if not found)
+    let rootfs_index = profile.partitions
+        .iter()
+        .position(|p| p.name == "rootfs")
+        .unwrap_or(7);
+
     match profile.boot_medium {
         crate::devices::BootMedium::SpiNand => {
             bootargs.push("root=ubi0:rootfs".to_string());
             bootargs.push("rootfstype=ubifs".to_string());
-            bootargs.push("ubi.mtd=7".to_string());
+            bootargs.push(format!("ubi.mtd={rootfs_index}"));
         }
         crate::devices::BootMedium::SdCard => {
-            bootargs.push("root=/dev/mmcblk1p7".to_string());
+            bootargs.push(format!("root=/dev/mmcblk1p{rootfs_index}"));
             bootargs.push("rootfstype=ext4".to_string());
             bootargs.push("rootwait".to_string());
         }
@@ -169,7 +175,8 @@ mod tests {
         let env = generate_env_txt(dev, &[]);
 
         assert!(env.contains("blkdevparts=mmcblk1:"));
-        assert!(env.contains("root=/dev/mmcblk1p7"));
+        // rootfs is 7th partition (0-indexed = 6)
+        assert!(env.contains("root=/dev/mmcblk1p6"));
         assert!(env.contains("rootfstype=ext4"));
         assert!(env.contains("rootwait"));
         assert!(env.contains("rk_dma_heap_cma=1M"));

@@ -569,10 +569,7 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>> {
         .map_err(|e| format!("Failed to list USB devices: {e}"))?
         .iter()
     {
-        let desc = match device.device_descriptor() {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
+        let Ok(desc) = device.device_descriptor() else { continue };
 
         if desc.vendor_id() != ROCKCHIP_VID {
             continue;
@@ -655,10 +652,7 @@ pub fn open_device(
     let target_path: Option<String> = if let Some(prefix) = serial_filter {
         let mut matches: Vec<(String, String)> = Vec::new();
         for device in devices.iter() {
-            let desc = match device.device_descriptor() {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
+            let Ok(desc) = device.device_descriptor() else { continue };
             if desc.vendor_id() != ROCKCHIP_VID || chip_name_for_pid(desc.product_id()).is_none() {
                 continue;
             }
@@ -702,19 +696,13 @@ pub fn open_device(
     let match_path = path_filter.or(target_path.as_deref());
 
     for device in devices.iter() {
-        let desc = match device.device_descriptor() {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
+        let Ok(desc) = device.device_descriptor() else { continue };
 
         if desc.vendor_id() != ROCKCHIP_VID {
             continue;
         }
 
-        let chip_name = match chip_name_for_pid(desc.product_id()) {
-            Some(name) => name,
-            None => continue,
-        };
+        let Some(chip_name) = chip_name_for_pid(desc.product_id()) else { continue };
 
         if let Some(match_path) = match_path
             && usb_path(&device) != match_path {

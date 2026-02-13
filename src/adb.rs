@@ -125,10 +125,7 @@ impl AdbConn {
             .map_err(|e| format!("Failed to list USB devices: {e}"))?
             .iter()
         {
-            let desc = match device.device_descriptor() {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
+            let Ok(desc) = device.device_descriptor() else { continue };
 
             if desc.vendor_id() != ROCKCHIP_VID {
                 continue;
@@ -140,10 +137,7 @@ impl AdbConn {
                     continue;
                 }
 
-            let handle = match device.open() {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
+            let Ok(handle) = device.open() else { continue };
 
             // Check serial prefix filter
             if let Some(filter) = serial_filter {
@@ -163,10 +157,7 @@ impl AdbConn {
             }
 
             // Find ADB interface
-            let config = match device.active_config_descriptor() {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
+            let Ok(config) = device.active_config_descriptor() else { continue };
 
             for interface in config.interfaces() {
                 for setting in interface.descriptors() {
@@ -185,14 +176,8 @@ impl AdbConn {
                             }
                         }
 
-                        let epin = match epin {
-                            Some(e) => e,
-                            None => continue,
-                        };
-                        let epout = match epout {
-                            Some(e) => e,
-                            None => continue,
-                        };
+                        let Some(epin) = epin else { continue };
+                        let Some(epout) = epout else { continue };
 
                         let iface = interface.number();
 

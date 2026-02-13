@@ -24,14 +24,9 @@ pub fn generate_env_txt(
             // Build mtdparts string
             let mut parts = Vec::new();
             for p in profile.partitions {
-                let size = if let Some(next) = profile.partitions.iter()
+                let size = profile.partitions.iter()
                     .find(|n| n.sector_offset > p.sector_offset && n.sector_offset > 0)
-                {
-                    // Calculate size from next partition
-                    (next.sector_offset - p.sector_offset) * 512
-                } else {
-                    // Last partition - use remaining space
-                    match profile.soc {
+                    .map_or_else(|| match profile.soc {
                         crate::devices::SocType::RV1103 => {
                             // 128 MB - current offset
                             (128 * 1024 * 1024) - (p.sector_offset * 512)
@@ -40,8 +35,7 @@ pub fn generate_env_txt(
                             // 256 MB - current offset
                             (256 * 1024 * 1024) - (p.sector_offset * 512)
                         }
-                    }
-                };
+                    }, |next| (next.sector_offset - p.sector_offset) * 512);
 
                 let size_kb = size / 1024;
                 if p.sector_offset > 0 {

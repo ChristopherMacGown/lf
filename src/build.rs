@@ -70,7 +70,7 @@ pub fn build_rkaf(
             .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
 
         let offset_u32 = u32::try_from(current_offset)
-            .map_err(|_| Error::Build(format!("Firmware too large: total size {} exceeds 4GB maximum", current_offset)))?;
+            .map_err(|_| Error::Build(format!("Firmware too large: total size {current_offset} exceeds 4GB maximum")))?;
         data_offsets.push(offset_u32);
         current_offset += data.len();
         partition_data.push(data);
@@ -85,7 +85,7 @@ pub fn build_rkaf(
 
     // data_length field (total size minus the tag)
     let data_length = u32::try_from(total_size - 4)
-        .map_err(|_| Error::Build(format!("Firmware too large: {} bytes exceeds 4GB maximum", total_size)))?;
+        .map_err(|_| Error::Build(format!("Firmware too large: {total_size} bytes exceeds 4GB maximum")))?;
     buf[0x04..0x08].copy_from_slice(&data_length.to_le_bytes());
 
     // model string (64 bytes max, null-terminated)
@@ -196,7 +196,7 @@ pub fn build_rkfw(
 
     // fw_offset (0x21: u32 LE)
     let fw_offset_u32 = u32::try_from(fw_offset)
-        .map_err(|_| Error::Build(format!("Firmware offset too large: {} bytes exceeds 4GB maximum", fw_offset)))?;
+        .map_err(|_| Error::Build(format!("Firmware offset too large: {fw_offset} bytes exceeds 4GB maximum")))?;
     buf[0x21..0x25].copy_from_slice(&fw_offset_u32.to_le_bytes());
 
     // fw_size (0x25: u32 LE)

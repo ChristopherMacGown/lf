@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::project::RootfsConfig;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,9 +31,9 @@ fn generate_alpine_dockerfile(
     // Add packages
     for (i, pkg) in config.packages.iter().enumerate() {
         if i == config.packages.len() - 1 {
-            dockerfile.push_str(&format!("    {pkg}\n"));
+            let _ = writeln!(dockerfile, "    {pkg}");
         } else {
-            dockerfile.push_str(&format!("    {pkg} \\\n"));
+            let _ = writeln!(dockerfile, "    {pkg} \\");
         }
     }
 
@@ -41,9 +42,9 @@ fn generate_alpine_dockerfile(
         dockerfile.push_str("\n# Remove unwanted packages\nRUN apk del \\\n");
         for (i, pkg) in config.remove.iter().enumerate() {
             if i == config.remove.len() - 1 {
-                dockerfile.push_str(&format!("    {pkg}\n"));
+                let _ = writeln!(dockerfile, "    {pkg}");
             } else {
-                dockerfile.push_str(&format!("    {pkg} \\\n"));
+                let _ = writeln!(dockerfile, "    {pkg} \\");
             }
         }
     }
@@ -59,10 +60,11 @@ fn generate_alpine_dockerfile(
             continue; // Skip scripts without filenames
         };
         let script_name = script_name.to_string_lossy();
-        dockerfile.push_str(&format!(
+        let _ = write!(
+            dockerfile,
             "\n# Run setup script {script_name}\nCOPY scripts/{script_name} /tmp/setup{i}.sh\n\
              RUN chmod +x /tmp/setup{i}.sh && /tmp/setup{i}.sh && rm /tmp/setup{i}.sh\n"
-        ));
+        );
     }
 
     // Set up init system
@@ -120,9 +122,9 @@ fn generate_ubuntu_dockerfile(
     // Add packages
     for (i, pkg) in config.packages.iter().enumerate() {
         if i == config.packages.len() - 1 {
-            dockerfile.push_str(&format!("    {pkg} && \\\n"));
+            let _ = writeln!(dockerfile, "    {pkg} && \\");
         } else {
-            dockerfile.push_str(&format!("    {pkg} \\\n"));
+            let _ = writeln!(dockerfile, "    {pkg} \\");
         }
     }
     dockerfile.push_str("    apt-get clean && \\\n    rm -rf /var/lib/apt/lists/*\n");
@@ -132,9 +134,9 @@ fn generate_ubuntu_dockerfile(
         dockerfile.push_str("\n# Remove unwanted packages\nRUN apt-get purge -y \\\n");
         for (i, pkg) in config.remove.iter().enumerate() {
             if i == config.remove.len() - 1 {
-                dockerfile.push_str(&format!("    {pkg} && \\\n"));
+                let _ = writeln!(dockerfile, "    {pkg} && \\");
             } else {
-                dockerfile.push_str(&format!("    {pkg} \\\n"));
+                let _ = writeln!(dockerfile, "    {pkg} \\");
             }
         }
         dockerfile.push_str("    apt-get autoremove -y && \\\n    apt-get clean\n");
@@ -151,10 +153,11 @@ fn generate_ubuntu_dockerfile(
             continue; // Skip scripts without filenames
         };
         let script_name = script_name.to_string_lossy();
-        dockerfile.push_str(&format!(
+        let _ = write!(
+            dockerfile,
             "\n# Run setup script {script_name}\nCOPY scripts/{script_name} /tmp/setup{i}.sh\n\
              RUN chmod +x /tmp/setup{i}.sh && /tmp/setup{i}.sh && rm /tmp/setup{i}.sh\n"
-        ));
+        );
     }
 
     // Set up init system

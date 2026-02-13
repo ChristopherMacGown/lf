@@ -1,11 +1,6 @@
 //! Luckfox flash tool - CLI application
 
 #![allow(clippy::expect_used)] // CLI code uses expect() with descriptive messages
-#![allow(clippy::manual_let_else)] // if-let-else patterns are often clearer for error handling
-#![allow(clippy::option_if_let_else)] // if-let-else is often more readable than map_or_else
-#![allow(clippy::format_push_string)] // format!() with push_str is clear and intentional
-#![allow(clippy::uninlined_format_args)] // Named format args can reduce readability
-#![allow(clippy::too_many_lines)] // CLI dispatch functions naturally grow large
 
 mod adb;
 mod build;
@@ -309,7 +304,7 @@ fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String]) {
 
 fn cmd_build_project(target_name: Option<&str>, clean: bool) {
     // Find project root
-    let project_root = if let Some(root) = project::find_project_root() { root } else {
+    let Some(project_root) = project::find_project_root() else {
         eprintln!("Could not find lf.toml. Run 'lf init' to create a new project.");
         std::process::exit(1);
     };
@@ -377,17 +372,18 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
         }
 
         // Get device profile
-        let device_profile = if let Some(profile) = devices::get_device(&target.device) { profile } else {
+        let Some(device_profile) = devices::get_device(&target.device) else {
             eprintln!("Unknown device: {}", target.device);
             std::process::exit(1);
         };
 
         // Determine rootfs config
         let rootfs_config = if let Some(ref rootfs_name) = target.rootfs {
-            if let Some(cfg) = config.rootfs.get(rootfs_name) { cfg } else {
+            let Some(cfg) = config.rootfs.get(rootfs_name) else {
                 eprintln!("Rootfs config not found: {rootfs_name}");
                 std::process::exit(1);
-            }
+            };
+            cfg
         } else {
             eprintln!("No rootfs specified for target: {}", target.device);
             std::process::exit(1);
@@ -783,6 +779,7 @@ fn cmd_reset(path: Option<&str>, serial: Option<&str>) {
     println!("Device reset");
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_cli() -> Command {
     Command::new("lf")
         .about("Luckfox flash tool")
@@ -983,6 +980,7 @@ fn build_cli() -> Command {
         )
 }
 
+#[allow(clippy::too_many_lines)]
 fn dispatch(matches: &ArgMatches) {
     let device = matches.get_one::<String>("device").map(std::string::String::as_str);
 

@@ -17,9 +17,9 @@ rusb = "0.9"
 jiff = "0.2"
 facet = "0.43"
 facet-toml = "0.43"
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
 
 
 [lints.rust]

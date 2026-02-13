@@ -31,46 +31,119 @@ pub struct DeviceProfile {
     pub partitions: &'static [PartitionLayout],
     pub cma_mb: u32, // CMA heap size (1 for headless, 24 for RV1103 camera, 66 for RV1106 ISP)
 
-    // Blob references (relative to rkbin base)
+    // Blob references (relative to rkbin base) — used by build pipeline
+    #[allow(dead_code)] // Build pipeline: needed for loader/firmware building (not yet wired up)
     pub ddr_blob: &'static str,
+    #[allow(dead_code)]
     pub usbplug_blob: &'static str,
+    #[allow(dead_code)]
     pub spl_blob: &'static str,
+    #[allow(dead_code)]
     pub hpmcu_blob: Option<&'static str>,
 }
 
 // RV1106 SPI-NAND partition layout (256 MB flash)
 const RV1106_NAND_PARTITIONS: &[PartitionLayout] = &[
-    PartitionLayout { name: "env", sector_offset: 0x00_000_000 },
-    PartitionLayout { name: "idblock", sector_offset: 0x00_000_200 },
-    PartitionLayout { name: "uboot", sector_offset: 0x00_000_400 },
-    PartitionLayout { name: "vnvm", sector_offset: 0x00_000_800 },
-    PartitionLayout { name: "boot", sector_offset: 0x00_000C00 },
-    PartitionLayout { name: "oem", sector_offset: 0x00_002C00 },
-    PartitionLayout { name: "userdata", sector_offset: 0x00_011C00 },
-    PartitionLayout { name: "rootfs", sector_offset: 0x00_016C00 },
+    PartitionLayout {
+        name: "env",
+        sector_offset: 0x00_000_000,
+    },
+    PartitionLayout {
+        name: "idblock",
+        sector_offset: 0x00_000_200,
+    },
+    PartitionLayout {
+        name: "uboot",
+        sector_offset: 0x00_000_400,
+    },
+    PartitionLayout {
+        name: "vnvm",
+        sector_offset: 0x00_000_800,
+    },
+    PartitionLayout {
+        name: "boot",
+        sector_offset: 0x00_000C00,
+    },
+    PartitionLayout {
+        name: "oem",
+        sector_offset: 0x00_002C00,
+    },
+    PartitionLayout {
+        name: "userdata",
+        sector_offset: 0x00_011C00,
+    },
+    PartitionLayout {
+        name: "rootfs",
+        sector_offset: 0x00_016C00,
+    },
 ];
 
 // RV1103 SPI-NAND partition layout (128 MB flash)
 const RV1103_NAND_PARTITIONS: &[PartitionLayout] = &[
-    PartitionLayout { name: "env", sector_offset: 0x00_000_000 },
-    PartitionLayout { name: "idblock", sector_offset: 0x00_000_200 },
-    PartitionLayout { name: "uboot", sector_offset: 0x00_000_400 },
-    PartitionLayout { name: "vnvm", sector_offset: 0x00_000_800 },
-    PartitionLayout { name: "boot", sector_offset: 0x00_000C00 },
-    PartitionLayout { name: "oem", sector_offset: 0x00_002C00 },
-    PartitionLayout { name: "userdata", sector_offset: 0x00_011C00 },
-    PartitionLayout { name: "rootfs", sector_offset: 0x00_014C00 },
+    PartitionLayout {
+        name: "env",
+        sector_offset: 0x00_000_000,
+    },
+    PartitionLayout {
+        name: "idblock",
+        sector_offset: 0x00_000_200,
+    },
+    PartitionLayout {
+        name: "uboot",
+        sector_offset: 0x00_000_400,
+    },
+    PartitionLayout {
+        name: "vnvm",
+        sector_offset: 0x00_000_800,
+    },
+    PartitionLayout {
+        name: "boot",
+        sector_offset: 0x00_000C00,
+    },
+    PartitionLayout {
+        name: "oem",
+        sector_offset: 0x00_002C00,
+    },
+    PartitionLayout {
+        name: "userdata",
+        sector_offset: 0x00_011C00,
+    },
+    PartitionLayout {
+        name: "rootfs",
+        sector_offset: 0x00_014C00,
+    },
 ];
 
 // SD Card partition layout (common for both SoCs)
 const SDCARD_PARTITIONS: &[PartitionLayout] = &[
-    PartitionLayout { name: "env", sector_offset: 0x00_000_000 },
-    PartitionLayout { name: "idblock", sector_offset: 0x00_000_040 },
-    PartitionLayout { name: "uboot", sector_offset: 0x00_000_440 },
-    PartitionLayout { name: "boot", sector_offset: 0x00_000_840 },
-    PartitionLayout { name: "oem", sector_offset: 0x00_010_840 },
-    PartitionLayout { name: "userdata", sector_offset: 0x00_110_840 },
-    PartitionLayout { name: "rootfs", sector_offset: 0x00_190_840 },
+    PartitionLayout {
+        name: "env",
+        sector_offset: 0x00_000_000,
+    },
+    PartitionLayout {
+        name: "idblock",
+        sector_offset: 0x00_000_040,
+    },
+    PartitionLayout {
+        name: "uboot",
+        sector_offset: 0x00_000_440,
+    },
+    PartitionLayout {
+        name: "boot",
+        sector_offset: 0x00_000_840,
+    },
+    PartitionLayout {
+        name: "oem",
+        sector_offset: 0x00_010_840,
+    },
+    PartitionLayout {
+        name: "userdata",
+        sector_offset: 0x00_110_840,
+    },
+    PartitionLayout {
+        name: "rootfs",
+        sector_offset: 0x00_190_840,
+    },
 ];
 
 pub const DEVICES: &[DeviceProfile] = &[
@@ -145,7 +218,6 @@ pub const DEVICES: &[DeviceProfile] = &[
         spl_blob: "bin/rv11/rv1103b_spl_v1.00.bin",
         hpmcu_blob: None,
     },
-
     // RV1106 devices
     DeviceProfile {
         name: "pico-zero",

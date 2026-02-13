@@ -9,7 +9,6 @@ const TIMEOUT: Duration = Duration::from_millis(2000);
 const MAX_BULK_CHUNK: usize = 131_072; // 128 KB
 pub const MAX_LBA_SECTORS: u16 = 16384; // 8 MiB per raw command
 
-const CBW_SIGNATURE: u32 = 0x5553_4243; // "USBC"
 const CSW_SIGNATURE: u32 = 0x5553_4253; // "USBS"
 
 const FLAG_IN: u8 = 0x80;
@@ -41,15 +40,39 @@ const KNOWN_PIDS: &[(u16, &str)] = &[
     (0x350f, "RK3506"),
 ];
 
-pub struct DeviceCtx {
-    pub handle: DeviceHandle<Context>,
-    pub epin: u8,
-    pub epout: u8,
-    pub maskrom: bool,
-    pub pid: u16,
-    pub chip_name: String,
+// Typestate markers for device mode
+pub trait DeviceMode {
+    const NAME: &'static str;
 }
 
+pub struct Maskrom;
+impl DeviceMode for Maskrom {
+    const NAME: &'static str = "maskrom";
+}
+
+pub struct Loader;
+impl DeviceMode for Loader {
+    const NAME: &'static str = "loader";
+}
+
+pub struct Device<Mode> {
+    handle: DeviceHandle<Context>,
+    pub epin: u8,
+    pub epout: u8,
+    pub pid: u16,
+    pub chip_name: String,
+    /// Bulk IN endpoint max packet size (512 for USB 2.0 HS, 1024 for USB 3.0)
+    max_packet_size: u16,
+    _mode: std::marker::PhantomData<Mode>,
+}
+
+pub enum OpenedDevice {
+    Maskrom(Device<Maskrom>),
+    Loader(Device<Loader>),
+}
+
+/// Flash hardware info — all fields parsed from device response.
+#[allow(dead_code)] // Protocol fields: parsed from ReadFlashInfo response, not all currently used
 pub struct FlashInfo {
     pub sector_total: u32,
     pub block_size: u16,
@@ -67,12 +90,9 @@ fn chip_name_for_pid(pid: u16) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
-fn gen_tag() -> u32 {
-    let mut tag: u32 = 0;
-    for _ in 0..4 {
-        tag = (tag << 8) | u32::from(rand::random::<u8>());
-    }
-    tag
+#[inline]
+fn gen_cbw_tag() -> u32 {
+    rand::random::<u32>()
 }
 
 /// Build a 31-byte CBW. Mixed endianness per spec.
@@ -87,7 +107,7 @@ fn build_cbw(
     size: u16,
 ) -> [u8; 31] {
     let mut cbw = [0u8; 31];
-    cbw[0..4].copy_from_slice(b"USBC");  // USB Mass Storage CBW signature
+    cbw[0..4].copy_from_slice(b"USBC"); // USB Mass Storage CBW signature
     // tag: big-endian
     cbw[4..8].copy_from_slice(&tag.to_be_bytes());
     // length: LITTLE-endian
@@ -129,277 +149,9 @@ fn parse_csw(buf: &[u8; 13], expected_tag: u32) -> Result<u8> {
     Ok(buf[0x0C])
 }
 
-impl DeviceCtx {
-    /// Claim USB interface 0 for bulk transfers. Must be called before
-    /// any bulk I/O (`read_lba`, `write_lba`, etc). Not needed for maskrom
-    /// control transfers.
-    pub fn claim_interface(&self) -> Result<()> {
-        if self.handle.kernel_driver_active(0).unwrap_or(false) {
-            self.handle
-                .detach_kernel_driver(0)
-                .map_err(|e| Error::Device(format!("Failed to detach kernel driver: {e}")))?;
-        }
-        self.handle
-            .claim_interface(0)
-            .map_err(|e| Error::Device(format!("Failed to claim interface 0: {e}")))?;
-        Ok(())
-    }
+// ── Maskrom-only methods (control transfers) ──
 
-    /// Bulk send with 128 KB chunking. Retries once on timeout.
-    fn bulk_send(&self, data: &[u8]) -> Result<()> {
-        let mut offset = 0;
-        while offset < data.len() {
-            let chunk = std::cmp::min(MAX_BULK_CHUNK, data.len() - offset);
-            let result = self
-                .handle
-                .write_bulk(self.epout, &data[offset..offset + chunk], TIMEOUT);
-            let sent = match result {
-                Ok(0) => {
-                    return Err(Error::Protocol(format!("Bulk send stalled at offset {offset}")));
-                }
-                Ok(n) => n,
-                Err(rusb::Error::Timeout) => {
-                    // Retry once
-                    self.handle
-                        .write_bulk(self.epout, &data[offset..offset + chunk], TIMEOUT)
-                        .map_err(|e| Error::Protocol(format!("Bulk send failed at offset {offset} after retry: {e}")))?
-                }
-                Err(e) => return Err(Error::Protocol(format!("Bulk send failed at offset {offset}: {e}"))),
-            };
-            offset += sent;
-        }
-        Ok(())
-    }
-
-    /// Bulk receive. Stops on short/zero-length packets (end of USB transfer phase).
-    /// Returns actual bytes received (may be less than `total`).
-    fn bulk_recv(&self, total: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; total];
-        let mut offset = 0;
-        while offset < total {
-            let result = self
-                .handle
-                .read_bulk(self.epin, &mut buf[offset..], TIMEOUT);
-            let n = match result {
-                Ok(n) => n,
-                Err(rusb::Error::Timeout) if offset > 0 => {
-                    // Already got some data, treat timeout as end of transfer
-                    break;
-                }
-                Err(rusb::Error::Timeout) => {
-                    // Retry once on first read
-                    self.handle
-                        .read_bulk(self.epin, &mut buf[offset..], TIMEOUT)
-                        .map_err(|e| Error::Protocol(format!("Bulk recv failed at offset {offset} after retry: {e}")))?
-                }
-                Err(e) => return Err(Error::Protocol(format!("Bulk recv failed at offset {offset}: {e}"))),
-            };
-            offset += n;
-            // Short or zero-length packet signals end of transfer phase
-            if n < 512 {
-                break;
-            }
-        }
-        buf.truncate(offset);
-        Ok(buf)
-    }
-
-    fn recv_csw(&self, tag: u32) -> Result<u8> {
-        let csw_buf = self.bulk_recv(13)?;
-        if csw_buf.len() < 13 {
-            return Err(Error::Protocol(format!("Short CSW: got {} bytes, expected 13", csw_buf.len())));
-        }
-        parse_csw(&csw_buf[..13].try_into()?, tag)
-    }
-
-    /// Send CBW, receive CSW. No data phase.
-    fn execute_nodata(&self, cbw: &[u8; 31], tag: u32) -> Result<u8> {
-        self.bulk_send(cbw)?;
-        self.recv_csw(tag)
-    }
-
-    /// Send CBW, receive data, receive CSW.
-    fn execute_read(&self, cbw: &[u8; 31], tag: u32, len: usize) -> Result<Vec<u8>> {
-        self.bulk_send(cbw)?;
-        let data = self.bulk_recv(len)?;
-        let status = self.recv_csw(tag)?;
-        if status != 0 {
-            return Err(Error::Protocol(format!("Command failed with status {status}")));
-        }
-        Ok(data)
-    }
-
-    /// Send CBW, send data, receive CSW.
-    fn execute_write(&self, cbw: &[u8; 31], tag: u32, data: &[u8]) -> Result<u8> {
-        self.bulk_send(cbw)?;
-        self.bulk_send(data)?;
-        self.recv_csw(tag)
-    }
-
-    // ── Commands ──
-
-    pub fn test_unit_ready(&self) -> Result<bool> {
-        let tag = gen_tag();
-        let cbw = build_cbw(tag, 0, FLAG_IN, 6, 0x00, 0x00, 0, 0);
-        let status = self.execute_nodata(&cbw, tag)?;
-        Ok(status == 0)
-    }
-
-    pub fn read_flash_info(&self) -> Result<FlashInfo> {
-        let tag = gen_tag();
-        let cbw = build_cbw(tag, 11, FLAG_IN, 6, 0x1a, 0x00, 0, 0);
-        let data = self.execute_read(&cbw, tag, 512)?;
-
-        // Validate minimum expected size
-        if data.len() < 11 {
-            return Err(Error::Protocol(format!(
-                "Flash info response too short: got {} bytes, expected 11",
-                data.len()
-            )));
-        }
-
-        Ok(FlashInfo {
-            sector_total: u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
-            block_size: u16::from_le_bytes([data[4], data[5]]),
-            page_size: data[6],
-            ecc_bits: data[7],
-            access_time: data[8],
-            manufacturer: data[9],
-            chip_select: data[10],
-        })
-    }
-
-    pub fn read_capability(&self) -> Result<[u8; 8]> {
-        let tag = gen_tag();
-        let cbw = build_cbw(tag, 8, FLAG_IN, 6, 0xaa, 0x00, 0, 0);
-        let data = self.execute_read(&cbw, tag, 8)?;
-
-        if data.len() < 8 {
-            return Err(Error::Protocol(format!(
-                "Capability response too short: got {} bytes, expected 8",
-                data.len()
-            )));
-        }
-
-        let mut cap = [0u8; 8];
-        cap.copy_from_slice(&data[..8]);
-        Ok(cap)
-    }
-
-    /// Read sectors from flash. Automatically chunks to `MAX_LBA_SECTORS`.
-    pub fn read_lba(&self, sector: u32, total_sectors: u32) -> Result<Vec<u8>> {
-        #[allow(clippy::cast_possible_truncation)] // Accepts truncation on platforms with <4GB address space
-        let mut result = Vec::with_capacity(total_sectors as usize * 512);
-        let mut remaining = total_sectors;
-        let mut addr = sector;
-        while remaining > 0 {
-            #[allow(clippy::cast_possible_truncation)] // Safe: min with MAX_LBA_SECTORS (16384) which fits in u16
-            let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), remaining) as u16;
-            let byte_len = u32::from(n) * 512;
-            let tag = gen_tag();
-            let cbw = build_cbw(tag, byte_len, FLAG_IN, 10, 0x14, 0x00, addr, n);
-            #[allow(clippy::cast_possible_truncation)] // Safe: byte_len <= MAX_LBA_SECTORS * 512 < usize::MAX
-            let data = self.execute_read(&cbw, tag, byte_len as usize)?;
-            result.extend_from_slice(&data);
-            addr += u32::from(n);
-            remaining -= u32::from(n);
-        }
-        Ok(result)
-    }
-
-    /// Write a single LBA chunk (up to `MAX_LBA_SECTORS`). Retries once on CSW error.
-    pub fn write_lba_raw(&self, sector: u32, count: u16, data: &[u8]) -> Result<()> {
-        let byte_len = u32::from(count) * 512;
-        let tag = gen_tag();
-        let cbw = build_cbw(tag, byte_len, FLAG_OUT, 10, 0x15, 0x00, sector, count);
-        let status = self.execute_write(&cbw, tag, data)?;
-        if status != 0 {
-            // Retry once
-            let tag = gen_tag();
-            let cbw = build_cbw(tag, byte_len, FLAG_OUT, 10, 0x15, 0x00, sector, count);
-            let status = self.execute_write(&cbw, tag, data)?;
-            if status != 0 {
-                return Err(Error::Protocol(format!("WriteLBA failed at sector {sector} after retry")));
-            }
-        }
-        Ok(())
-    }
-
-    /// Write sectors to flash. Automatically chunks to `MAX_LBA_SECTORS`.
-    pub fn write_lba(&self, sector: u32, data: &[u8]) -> Result<()> {
-        #[allow(clippy::cast_possible_truncation)] // Validated: sectors <= u32::MAX / 512
-        let total_sectors = u32::try_from(data.len().div_ceil(512))
-            .map_err(|_| Error::Protocol(format!("Data too large: {} bytes exceeds maximum flashable size", data.len())))?;
-        let mut remaining = total_sectors;
-        let mut addr = sector;
-        let mut offset = 0usize;
-        while remaining > 0 {
-            #[allow(clippy::cast_possible_truncation)] // Safe: min with MAX_LBA_SECTORS (16384) which fits in u16
-            let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), remaining) as u16;
-            let byte_len = usize::from(n) * 512;
-            let end = std::cmp::min(offset + byte_len, data.len());
-            let mut chunk = vec![0u8; byte_len];
-            chunk[..end - offset].copy_from_slice(&data[offset..end]);
-            self.write_lba_raw(addr, n, &chunk)?;
-            addr += u32::from(n);
-            offset += byte_len;
-            remaining -= u32::from(n);
-        }
-        Ok(())
-    }
-
-    pub fn erase_lba(&self, sector: u32, total_sectors: u32) -> Result<()> {
-        let mut remaining = total_sectors;
-        let mut addr = sector;
-        while remaining > 0 {
-            #[allow(clippy::cast_possible_truncation)] // Safe: min with MAX_LBA_SECTORS (16384) which fits in u16
-            let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), remaining) as u16;
-            let tag = gen_tag();
-            let cbw = build_cbw(tag, 0, FLAG_OUT, 10, 0x25, 0x00, addr, n);
-            let status = self.execute_nodata(&cbw, tag)?;
-            if status != 0 {
-                return Err(Error::Protocol(format!("EraseLBA failed at sector {addr}")));
-            }
-            addr += u32::from(n);
-            remaining -= u32::from(n);
-        }
-        Ok(())
-    }
-
-    /// Read from vendor storage. Opcode 0x27.
-    /// index = item ID (e.g. 1 for `SN_ID`), `vs_type` = 0 for vendor partition.
-    pub fn vs_read(&self, index: u16, vs_type: u16) -> Result<Vec<u8>> {
-        let tag = gen_tag();
-        let address = (u32::from(index) << 16) | u32::from(vs_type);
-        let len: u16 = 1024;
-        let cbw = build_cbw(tag, u32::from(len), FLAG_IN, 10, 0x27, 0x00, address, len);
-        self.execute_read(&cbw, tag, len as usize)
-    }
-
-    /// Write to vendor storage. Opcode 0x26.
-    pub fn vs_write(&self, index: u16, vs_type: u16, data: &[u8]) -> Result<()> {
-        let tag = gen_tag();
-        let address = (u32::from(index) << 16) | u32::from(vs_type);
-        #[allow(clippy::cast_possible_truncation)] // Safe: vendor storage regions are small (typically < 1KB)
-        let len = data.len() as u16;
-        let cbw = build_cbw(tag, u32::from(len), FLAG_OUT, 10, 0x26, 0x00, address, len);
-        let status = self.execute_write(&cbw, tag, data)?;
-        if status != 0 {
-            return Err(Error::Protocol(format!("VS write failed with status {status}")));
-        }
-        Ok(())
-    }
-
-    pub fn reset_device(&self, subcode: u8) -> Result<()> {
-        let tag = gen_tag();
-        let cbw = build_cbw(tag, 0, FLAG_OUT, 6, 0xff, subcode, 0, 0);
-        let status = self.execute_nodata(&cbw, tag)?;
-        if status != 0 {
-            return Err(Error::Protocol("ResetDevice failed".to_string()));
-        }
-        Ok(())
-    }
-
+impl Device<Maskrom> {
     /// Send a data section via USB control transfers (maskrom vendor request).
     /// Handles alignment edge case, CRC-16 append, and 4096-byte chunking.
     fn send_vendor_request(&self, code: u16, data: &[u8]) -> Result<()> {
@@ -437,8 +189,17 @@ impl DeviceCtx {
             eprint!("\r  Uploading chunk {chunk_num}/{total_chunks}...");
             let n = self
                 .handle
-                .write_control(0x40, 0x0C, 0x0000, code, &buf[total..total + chunk], ctrl_timeout)
-                .map_err(|e| Error::Protocol(format!("Control transfer failed at offset {total}: {e}")))?;
+                .write_control(
+                    0x40,
+                    0x0C,
+                    0x0000,
+                    code,
+                    &buf[total..total + chunk],
+                    ctrl_timeout,
+                )
+                .map_err(|e| {
+                    Error::Protocol(format!("Control transfer failed at offset {total}: {e}"))
+                })?;
             if n != chunk {
                 return Err(Error::Protocol(format!(
                     "Control transfer short write at offset {total}: wrote {n}/{chunk}"
@@ -450,7 +211,9 @@ impl DeviceCtx {
         if pend {
             self.handle
                 .write_control(0x40, 0x0C, 0x0000, code, &[0x00], ctrl_timeout)
-                .map_err(|e| Error::Protocol(format!("Control transfer trailing byte failed: {e}")))?;
+                .map_err(|e| {
+                    Error::Protocol(format!("Control transfer trailing byte failed: {e}"))
+                })?;
         }
 
         Ok(())
@@ -460,9 +223,14 @@ impl DeviceCtx {
     /// Parses the LDR/BOOT header to extract separate 471 and 472 code
     /// entries, then uploads each via vendor request control transfers.
     /// Boot data is sent as-is; the maskrom ROM handles decryption internally.
-    pub fn maskrom_upload(&self, boot_data: &[u8]) -> Result<()> {
+    ///
+    /// Consumes self because the device disconnects and re-enumerates as a
+    /// loader device after the upload completes.
+    pub fn upload_boot(self, boot_data: &[u8]) -> Result<()> {
         if boot_data.len() < 102 {
-            return Err(Error::Protocol("Boot data too small for LDR header".to_string()));
+            return Err(Error::Protocol(
+                "Boot data too small for LDR header".to_string(),
+            ));
         }
 
         let tag = u32::from_le_bytes([boot_data[0], boot_data[1], boot_data[2], boot_data[3]]);
@@ -473,31 +241,23 @@ impl DeviceCtx {
         }
 
         let entry_471_count = boot_data[25] as usize;
-        let entry_471_offset =
-            u32::from_le_bytes(boot_data[26..30].try_into()?) as usize;
+        let entry_471_offset = u32::from_le_bytes(boot_data[26..30].try_into()?) as usize;
         let entry_471_size = boot_data[30] as usize;
 
         let entry_472_count = boot_data[31] as usize;
-        let entry_472_offset =
-            u32::from_le_bytes(boot_data[32..36].try_into()?) as usize;
+        let entry_472_offset = u32::from_le_bytes(boot_data[32..36].try_into()?) as usize;
         let entry_472_size = boot_data[36] as usize;
 
-        eprintln!(
-            "  LDR header: 471 entries={entry_471_count}, 472 entries={entry_472_count}"
-        );
+        eprintln!("  LDR header: 471 entries={entry_471_count}, 472 entries={entry_472_count}");
 
         // Upload 471 entries
         for i in 0..entry_471_count {
-            self.upload_boot_entry(
-                boot_data, 0x0471, entry_471_offset, entry_471_size, i,
-            )?;
+            self.upload_boot_entry(boot_data, 0x0471, entry_471_offset, entry_471_size, i)?;
         }
 
         // Upload 472 entries
         for i in 0..entry_472_count {
-            self.upload_boot_entry(
-                boot_data, 0x0472, entry_472_offset, entry_472_size, i,
-            )?;
+            self.upload_boot_entry(boot_data, 0x0472, entry_472_offset, entry_472_size, i)?;
         }
 
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -523,8 +283,7 @@ impl DeviceCtx {
             u32::from_le_bytes(boot_data[entry_off + 45..entry_off + 49].try_into()?) as usize;
         let data_size =
             u32::from_le_bytes(boot_data[entry_off + 49..entry_off + 53].try_into()?) as usize;
-        let data_delay =
-            u32::from_le_bytes(boot_data[entry_off + 53..entry_off + 57].try_into()?);
+        let data_delay = u32::from_le_bytes(boot_data[entry_off + 53..entry_off + 57].try_into()?);
 
         if data_size == 0 {
             return Ok(());
@@ -554,12 +313,336 @@ impl DeviceCtx {
     }
 }
 
+// ── Loader-only methods (bulk CBW/CSW transfers) ──
+
+impl Device<Loader> {
+    /// Claim USB interface 0 for bulk transfers.
+    fn claim_interface(&self) -> Result<()> {
+        if self.handle.kernel_driver_active(0).unwrap_or(false) {
+            self.handle
+                .detach_kernel_driver(0)
+                .map_err(|e| Error::Device(format!("Failed to detach kernel driver: {e}")))?;
+        }
+        self.handle
+            .claim_interface(0)
+            .map_err(|e| Error::Device(format!("Failed to claim interface 0: {e}")))?;
+        Ok(())
+    }
+
+    /// Bulk send with 128 KB chunking. Retries once on timeout.
+    ///
+    /// `rusb` returns `Ok(n)` for partial transfers on timeout (when n > 0),
+    /// so `Err(Timeout)` only fires when zero bytes were sent — retry is safe.
+    fn bulk_send(&self, data: &[u8]) -> Result<()> {
+        let mut offset = 0;
+        while offset < data.len() {
+            let chunk = std::cmp::min(MAX_BULK_CHUNK, data.len() - offset);
+            let result = self
+                .handle
+                .write_bulk(self.epout, &data[offset..offset + chunk], TIMEOUT);
+            let sent = match result {
+                Ok(0) => {
+                    return Err(Error::Protocol(format!(
+                        "Bulk send stalled at offset {offset}"
+                    )));
+                }
+                Ok(n) => n,
+                Err(rusb::Error::Timeout) => {
+                    // Retry once
+                    self.handle
+                        .write_bulk(self.epout, &data[offset..offset + chunk], TIMEOUT)
+                        .map_err(|e| {
+                            Error::Protocol(format!(
+                                "Bulk send failed at offset {offset} after retry: {e}"
+                            ))
+                        })?
+                }
+                Err(e) => {
+                    return Err(Error::Protocol(format!(
+                        "Bulk send failed at offset {offset}: {e}"
+                    )));
+                }
+            };
+            offset += sent;
+        }
+        Ok(())
+    }
+
+    /// Bulk receive. Stops on short/zero-length packets (end of USB transfer phase).
+    /// Returns actual bytes received (may be less than `total`).
+    ///
+    /// `rusb` returns `Ok(n)` for partial reads on timeout (when n > 0),
+    /// so `Err(Timeout)` only fires when zero bytes were received — retry is safe.
+    fn bulk_recv(&self, total: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; total];
+        let mut offset = 0;
+        while offset < total {
+            let result = self
+                .handle
+                .read_bulk(self.epin, &mut buf[offset..], TIMEOUT);
+            let n = match result {
+                Ok(n) => n,
+                Err(rusb::Error::Timeout) if offset > 0 => {
+                    // Already got some data, treat timeout as end of transfer
+                    break;
+                }
+                Err(rusb::Error::Timeout) => {
+                    // Retry once on first read
+                    self.handle
+                        .read_bulk(self.epin, &mut buf[offset..], TIMEOUT)
+                        .map_err(|e| {
+                            Error::Protocol(format!(
+                                "Bulk recv failed at offset {offset} after retry: {e}"
+                            ))
+                        })?
+                }
+                Err(e) => {
+                    return Err(Error::Protocol(format!(
+                        "Bulk recv failed at offset {offset}: {e}"
+                    )));
+                }
+            };
+            offset += n;
+            // Short packet (less than endpoint max) signals end of transfer phase
+            if n < usize::from(self.max_packet_size) {
+                break;
+            }
+        }
+        buf.truncate(offset);
+        Ok(buf)
+    }
+
+    fn recv_csw(&self, tag: u32) -> Result<u8> {
+        let csw_buf = self.bulk_recv(13)?;
+        if csw_buf.len() < 13 {
+            return Err(Error::Protocol(format!(
+                "Short CSW: got {} bytes, expected 13",
+                csw_buf.len()
+            )));
+        }
+        parse_csw(&csw_buf[..13].try_into()?, tag)
+    }
+
+    /// Send CBW, receive CSW. No data phase.
+    fn execute_nodata(&self, cbw: &[u8; 31], tag: u32) -> Result<u8> {
+        self.bulk_send(cbw)?;
+        self.recv_csw(tag)
+    }
+
+    /// Send CBW, receive data, receive CSW.
+    fn execute_read(&self, cbw: &[u8; 31], tag: u32, len: usize) -> Result<Vec<u8>> {
+        self.bulk_send(cbw)?;
+        let data = self.bulk_recv(len)?;
+        let status = self.recv_csw(tag)?;
+        if status != 0 {
+            return Err(Error::Protocol(format!(
+                "Command failed with status {status}"
+            )));
+        }
+        Ok(data)
+    }
+
+    /// Send CBW, send data, receive CSW.
+    fn execute_write(&self, cbw: &[u8; 31], tag: u32, data: &[u8]) -> Result<u8> {
+        self.bulk_send(cbw)?;
+        self.bulk_send(data)?;
+        self.recv_csw(tag)
+    }
+
+    // ── Commands ──
+
+    pub fn test_unit_ready(&self) -> Result<bool> {
+        let tag = gen_cbw_tag();
+        let cbw = build_cbw(tag, 0, FLAG_IN, 6, 0x00, 0x00, 0, 0);
+        let status = self.execute_nodata(&cbw, tag)?;
+        Ok(status == 0)
+    }
+
+    pub fn read_flash_info(&self) -> Result<FlashInfo> {
+        let tag = gen_cbw_tag();
+        let cbw = build_cbw(tag, 11, FLAG_IN, 6, 0x1a, 0x00, 0, 0);
+        let data = self.execute_read(&cbw, tag, 512)?;
+
+        // Validate minimum expected size
+        if data.len() < 11 {
+            return Err(Error::Protocol(format!(
+                "Flash info response too short: got {} bytes, expected 11",
+                data.len()
+            )));
+        }
+
+        Ok(FlashInfo {
+            sector_total: u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
+            block_size: u16::from_le_bytes([data[4], data[5]]),
+            page_size: data[6],
+            ecc_bits: data[7],
+            access_time: data[8],
+            manufacturer: data[9],
+            chip_select: data[10],
+        })
+    }
+
+    pub fn read_capability(&self) -> Result<[u8; 8]> {
+        let tag = gen_cbw_tag();
+        let cbw = build_cbw(tag, 8, FLAG_IN, 6, 0xaa, 0x00, 0, 0);
+        let data = self.execute_read(&cbw, tag, 8)?;
+
+        if data.len() < 8 {
+            return Err(Error::Protocol(format!(
+                "Capability response too short: got {} bytes, expected 8",
+                data.len()
+            )));
+        }
+
+        let mut cap = [0u8; 8];
+        cap.copy_from_slice(&data[..8]);
+        Ok(cap)
+    }
+
+    /// Read sectors from flash. Automatically chunks to `MAX_LBA_SECTORS`.
+    pub fn read_lba(&self, sector: u32, total_sectors: u32) -> Result<Vec<u8>> {
+        #[allow(clippy::cast_possible_truncation)]
+        // Accepts truncation on platforms with <4GB address space
+        let mut result = Vec::with_capacity(total_sectors as usize * 512);
+        let mut remaining = total_sectors;
+        let mut addr = sector;
+        while remaining > 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            // Safe: min with MAX_LBA_SECTORS (16384) which fits in u16
+            let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), remaining) as u16;
+            let byte_len = u32::from(n) * 512;
+            let tag = gen_cbw_tag();
+            let cbw = build_cbw(tag, byte_len, FLAG_IN, 10, 0x14, 0x00, addr, n);
+            #[allow(clippy::cast_possible_truncation)]
+            // Safe: byte_len <= MAX_LBA_SECTORS * 512 < usize::MAX
+            let data = self.execute_read(&cbw, tag, byte_len as usize)?;
+            result.extend_from_slice(&data);
+            addr += u32::from(n);
+            remaining -= u32::from(n);
+        }
+        Ok(result)
+    }
+
+    /// Write a single LBA chunk (up to `MAX_LBA_SECTORS`). Retries once on CSW error.
+    pub fn write_lba_raw(&self, sector: u32, count: u16, data: &[u8]) -> Result<()> {
+        let byte_len = u32::from(count) * 512;
+        let tag = gen_cbw_tag();
+        let cbw = build_cbw(tag, byte_len, FLAG_OUT, 10, 0x15, 0x00, sector, count);
+        let status = self.execute_write(&cbw, tag, data)?;
+        if status != 0 {
+            // Retry once
+            let tag = gen_cbw_tag();
+            let cbw = build_cbw(tag, byte_len, FLAG_OUT, 10, 0x15, 0x00, sector, count);
+            let status = self.execute_write(&cbw, tag, data)?;
+            if status != 0 {
+                return Err(Error::Protocol(format!(
+                    "WriteLBA failed at sector {sector} after retry"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Write sectors to flash. Automatically chunks to `MAX_LBA_SECTORS`.
+    /// Calls `on_progress(written_sectors, total_sectors)` after each chunk.
+    pub fn write_lba(
+        &self,
+        sector: u32,
+        data: &[u8],
+        mut on_progress: impl FnMut(u32, u32),
+    ) -> Result<()> {
+        #[allow(clippy::cast_possible_truncation)] // Validated: sectors <= u32::MAX / 512
+        let total_sectors = u32::try_from(data.len().div_ceil(512)).map_err(|_| {
+            Error::Protocol(format!(
+                "Data too large: {} bytes exceeds maximum flashable size",
+                data.len()
+            ))
+        })?;
+        let mut written: u32 = 0;
+        let mut addr = sector;
+        let mut offset = 0usize;
+        while written < total_sectors {
+            #[allow(clippy::cast_possible_truncation)]
+            // Safe: min with MAX_LBA_SECTORS (16384) which fits in u16
+            let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), total_sectors - written) as u16;
+            let byte_len = usize::from(n) * 512;
+            let end = std::cmp::min(offset + byte_len, data.len());
+            let mut chunk = vec![0u8; byte_len];
+            chunk[..end - offset].copy_from_slice(&data[offset..end]);
+            self.write_lba_raw(addr, n, &chunk)?;
+            written += u32::from(n);
+            addr += u32::from(n);
+            offset += byte_len;
+            on_progress(written, total_sectors);
+        }
+        Ok(())
+    }
+
+    pub fn erase_lba(&self, sector: u32, total_sectors: u32) -> Result<()> {
+        let mut remaining = total_sectors;
+        let mut addr = sector;
+        while remaining > 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            // Safe: min with MAX_LBA_SECTORS (16384) which fits in u16
+            let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), remaining) as u16;
+            let tag = gen_cbw_tag();
+            let cbw = build_cbw(tag, 0, FLAG_OUT, 10, 0x25, 0x00, addr, n);
+            let status = self.execute_nodata(&cbw, tag)?;
+            if status != 0 {
+                return Err(Error::Protocol(format!("EraseLBA failed at sector {addr}")));
+            }
+            addr += u32::from(n);
+            remaining -= u32::from(n);
+        }
+        Ok(())
+    }
+
+    /// Read from vendor storage. Opcode 0x27.
+    /// index = item ID (e.g. 1 for `SN_ID`), `vs_type` = 0 for vendor partition.
+    pub fn vs_read(&self, index: u16, vs_type: u16) -> Result<Vec<u8>> {
+        let tag = gen_cbw_tag();
+        let address = (u32::from(index) << 16) | u32::from(vs_type);
+        let len: u16 = 1024;
+        let cbw = build_cbw(tag, u32::from(len), FLAG_IN, 10, 0x27, 0x00, address, len);
+        self.execute_read(&cbw, tag, len as usize)
+    }
+
+    /// Write to vendor storage. Opcode 0x26.
+    pub fn vs_write(&self, index: u16, vs_type: u16, data: &[u8]) -> Result<()> {
+        let tag = gen_cbw_tag();
+        let address = (u32::from(index) << 16) | u32::from(vs_type);
+        #[allow(clippy::cast_possible_truncation)]
+        // Safe: vendor storage regions are small (typically < 1KB)
+        let len = data.len() as u16;
+        let cbw = build_cbw(tag, u32::from(len), FLAG_OUT, 10, 0x26, 0x00, address, len);
+        let status = self.execute_write(&cbw, tag, data)?;
+        if status != 0 {
+            return Err(Error::Protocol(format!(
+                "VS write failed with status {status}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn reset_device(&self, subcode: u8) -> Result<()> {
+        let tag = gen_cbw_tag();
+        let cbw = build_cbw(tag, 0, FLAG_OUT, 6, 0xff, subcode, 0, 0);
+        let status = self.execute_nodata(&cbw, tag)?;
+        if status != 0 {
+            return Err(Error::Protocol("ResetDevice failed".to_string()));
+        }
+        Ok(())
+    }
+}
+
+/// USB device info from enumeration — all fields parsed from descriptors.
 pub struct DeviceInfo {
     pub pid: u16,
     pub chip_name: String,
     pub mode: String,
     pub path: String,
     pub manufacturer: Option<String>,
+    #[allow(dead_code)] // Parsed from USB descriptor, not currently displayed
     pub product: Option<String>,
     pub serial: Option<String>,
 }
@@ -586,7 +669,9 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>> {
         .map_err(|e| Error::Device(format!("Failed to list USB devices: {e}")))?
         .iter()
     {
-        let Ok(desc) = device.device_descriptor() else { continue };
+        let Ok(desc) = device.device_descriptor() else {
+            continue;
+        };
 
         if desc.vendor_id() != ROCKCHIP_VID {
             continue;
@@ -655,10 +740,7 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>> {
     Ok(devices)
 }
 
-pub fn open_device(
-    path_filter: Option<&str>,
-    serial_filter: Option<&str>,
-) -> Result<DeviceCtx> {
+pub fn open_device(path_filter: Option<&str>, serial_filter: Option<&str>) -> Result<OpenedDevice> {
     let ctx = Context::new().map_err(|e| Error::Device(format!("Failed to init libusb: {e}")))?;
     let devices = ctx
         .devices()
@@ -669,7 +751,9 @@ pub fn open_device(
     let target_path: Option<String> = if let Some(prefix) = serial_filter {
         let mut matches: Vec<(String, String)> = Vec::new();
         for device in devices.iter() {
-            let Ok(desc) = device.device_descriptor() else { continue };
+            let Ok(desc) = device.device_descriptor() else {
+                continue;
+            };
             if desc.vendor_id() != ROCKCHIP_VID || chip_name_for_pid(desc.product_id()).is_none() {
                 continue;
             }
@@ -694,7 +778,7 @@ pub fn open_device(
             0 => {
                 return Err(Error::Protocol(format!(
                     "No Rockchip device with serial matching prefix \"{prefix}\""
-                )))
+                )));
             }
             1 => Some(matches.remove(0).0),
             _ => {
@@ -713,18 +797,23 @@ pub fn open_device(
     let match_path = path_filter.or(target_path.as_deref());
 
     for device in devices.iter() {
-        let Ok(desc) = device.device_descriptor() else { continue };
+        let Ok(desc) = device.device_descriptor() else {
+            continue;
+        };
 
         if desc.vendor_id() != ROCKCHIP_VID {
             continue;
         }
 
-        let Some(chip_name) = chip_name_for_pid(desc.product_id()) else { continue };
+        let Some(chip_name) = chip_name_for_pid(desc.product_id()) else {
+            continue;
+        };
 
         if let Some(match_path) = match_path
-            && usb_path(&device) != match_path {
-                continue;
-            }
+            && usb_path(&device) != match_path
+        {
+            continue;
+        }
 
         let handle = device
             .open()
@@ -737,6 +826,7 @@ pub fn open_device(
 
         let mut epin: Option<u8> = None;
         let mut epout: Option<u8> = None;
+        let mut max_packet_size: u16 = 512; // default to USB 2.0 HS
 
         for interface in config.interfaces() {
             for setting in interface.descriptors() {
@@ -744,6 +834,7 @@ pub fn open_device(
                     if endpoint.transfer_type() == rusb::TransferType::Bulk {
                         if endpoint.direction() == rusb::Direction::In {
                             epin = Some(endpoint.address());
+                            max_packet_size = endpoint.max_packet_size();
                         } else {
                             epout = Some(endpoint.address());
                         }
@@ -775,43 +866,60 @@ pub fn open_device(
             !bcd_loader && !has_strings
         };
 
-        let ctx = DeviceCtx {
+        let pid = desc.product_id();
+        let chip_name = chip_name.to_string();
+
+        if maskrom {
+            return Ok(OpenedDevice::Maskrom(Device {
+                handle,
+                epin,
+                epout,
+                pid,
+                chip_name,
+                max_packet_size,
+                _mode: std::marker::PhantomData,
+            }));
+        }
+
+        let dev = Device {
             handle,
             epin,
             epout,
-            maskrom,
-            pid: desc.product_id(),
-            chip_name: chip_name.to_string(),
+            pid,
+            chip_name,
+            max_packet_size,
+            _mode: std::marker::PhantomData,
         };
-
-        // Only claim interface for loader mode (bulk transfers).
+        // Claim interface for loader mode (bulk transfers).
         // Maskrom devices only need control transfers (endpoint 0)
         // and claiming the interface can interfere on macOS.
-        if !maskrom {
-            ctx.claim_interface()?;
-        }
-
-        return Ok(ctx);
+        dev.claim_interface()?;
+        return Ok(OpenedDevice::Loader(dev));
     }
 
-    Err(Error::Protocol("No Rockchip device found. Is the device connected and in maskrom/loader mode?".to_string()))
+    Err(Error::Protocol(
+        "No Rockchip device found. Is the device connected and in maskrom/loader mode?".to_string(),
+    ))
 }
 
-/// Poll USB bus until a maskrom/loader device appears, with timeout.
-pub fn wait_for_device(
-    path_filter: Option<&str>,
-    timeout_secs: u64,
-) -> Result<DeviceCtx> {
+/// Poll USB bus until a loader-mode device appears, with timeout.
+/// Used after maskrom boot upload when the device re-enumerates.
+pub fn wait_for_loader(path_filter: Option<&str>, timeout_secs: u64) -> Result<Device<Loader>> {
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut attempt = 0u32;
     loop {
         attempt += 1;
         match open_device(path_filter, None) {
-            Ok(dev) => return Ok(dev),
-            Err(_) if std::time::Instant::now() < deadline => {
+            Ok(OpenedDevice::Loader(dev)) => return Ok(dev),
+            Ok(OpenedDevice::Maskrom(_)) | Err(_) if std::time::Instant::now() < deadline => {
                 eprint!("\rWaiting for device to appear (attempt {attempt})...");
                 let _ = std::io::Write::flush(&mut std::io::stderr());
                 std::thread::sleep(Duration::from_millis(500));
+            }
+            Ok(OpenedDevice::Maskrom(_)) => {
+                return Err(Error::Device(
+                    "Device still in maskrom mode after boot upload".to_string(),
+                ));
             }
             Err(e) => return Err(e),
         }
@@ -881,7 +989,10 @@ mod tests {
         buf[0..4].copy_from_slice(&0x00_000_000u32.to_be_bytes());
         buf[4..8].copy_from_slice(&1u32.to_be_bytes());
         let err = parse_csw(&buf, 1).unwrap_err();
-        assert!(matches!(err, Error::Protocol(ref msg) if msg.contains("bad CSW signature")), "got: {err}");
+        assert!(
+            matches!(err, Error::Protocol(ref msg) if msg.contains("bad CSW signature")),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -890,7 +1001,10 @@ mod tests {
         buf[0..4].copy_from_slice(&CSW_SIGNATURE.to_be_bytes());
         buf[4..8].copy_from_slice(&99u32.to_be_bytes());
         let err = parse_csw(&buf, 100).unwrap_err();
-        assert!(matches!(err, Error::Protocol(ref msg) if msg.contains("tag mismatch")), "got: {err}");
+        assert!(
+            matches!(err, Error::Protocol(ref msg) if msg.contains("tag mismatch")),
+            "got: {err}"
+        );
     }
 
     #[test]

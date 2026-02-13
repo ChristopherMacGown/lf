@@ -22,22 +22,28 @@ const fn get_rootfs_max_leb_count(profile: &DeviceProfile) -> u32 {
 }
 
 /// Build UBIFS image from directory
-pub fn build_ubifs(
-    source_dir: &Path,
-    output_path: &Path,
-    max_leb_count: u32,
-) -> Result<()> {
+pub fn build_ubifs(source_dir: &Path, output_path: &Path, max_leb_count: u32) -> Result<()> {
     let output = Command::new("mkfs.ubifs")
-        .arg("-x").arg("lzo")                           // LZO compression
-        .arg("-e").arg(format!("{NAND_LEB_SIZE}"))   // LEB size
-        .arg("-m").arg(format!("{NAND_PAGE_SIZE}"))  // Min I/O (page size)
-        .arg("-c").arg(format!("{max_leb_count}"))   // Max LEB count
-        .arg("-d").arg(source_dir)                      // Source directory
-        .arg("-F")                                      // Space fixup
-        .arg("-v")                                      // Verbose
-        .arg("-o").arg(output_path)                     // Output file
+        .arg("-x")
+        .arg("lzo") // LZO compression
+        .arg("-e")
+        .arg(format!("{NAND_LEB_SIZE}")) // LEB size
+        .arg("-m")
+        .arg(format!("{NAND_PAGE_SIZE}")) // Min I/O (page size)
+        .arg("-c")
+        .arg(format!("{max_leb_count}")) // Max LEB count
+        .arg("-d")
+        .arg(source_dir) // Source directory
+        .arg("-F") // Space fixup
+        .arg("-v") // Verbose
+        .arg("-o")
+        .arg(output_path) // Output file
         .output()
-        .map_err(|e| Error::Build(format!("Failed to execute mkfs.ubifs: {e}\nMake sure mtd-utils is installed")))?;
+        .map_err(|e| {
+            Error::Build(format!(
+                "Failed to execute mkfs.ubifs: {e}\nMake sure mtd-utils is installed"
+            ))
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -48,11 +54,7 @@ pub fn build_ubifs(
 }
 
 /// Build UBI image wrapping UBIFS
-pub fn build_ubi(
-    ubifs_path: &Path,
-    output_path: &Path,
-    vol_name: &str,
-) -> Result<()> {
+pub fn build_ubi(ubifs_path: &Path, output_path: &Path, vol_name: &str) -> Result<()> {
     // Create ubinize config
     let temp_dir = std::env::temp_dir();
     let ubinize_cfg = temp_dir.join("lf_ubinize.cfg");
@@ -75,13 +77,20 @@ pub fn build_ubi(
 
     // Call ubinize
     let output = Command::new("ubinize")
-        .arg("-o").arg(output_path)
-        .arg("-m").arg(format!("{NAND_PAGE_SIZE}"))
-        .arg("-p").arg(format!("{NAND_ERASE_BLOCK_SIZE}"))
+        .arg("-o")
+        .arg(output_path)
+        .arg("-m")
+        .arg(format!("{NAND_PAGE_SIZE}"))
+        .arg("-p")
+        .arg(format!("{NAND_ERASE_BLOCK_SIZE}"))
         .arg("-v")
         .arg(&ubinize_cfg)
         .output()
-        .map_err(|e| Error::Build(format!("Failed to execute ubinize: {e}\nMake sure mtd-utils is installed")))?;
+        .map_err(|e| {
+            Error::Build(format!(
+                "Failed to execute ubinize: {e}\nMake sure mtd-utils is installed"
+            ))
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -116,11 +125,7 @@ pub fn extract_tarball(tarball: &Path, dest_dir: &Path) -> Result<()> {
 }
 
 /// Build complete rootfs.img from tarball or directory
-pub fn build_rootfs_img(
-    source: &Path,
-    output_path: &Path,
-    profile: &DeviceProfile,
-) -> Result<()> {
+pub fn build_rootfs_img(source: &Path, output_path: &Path, profile: &DeviceProfile) -> Result<()> {
     // Check platform
     #[cfg(target_os = "macos")]
     {
@@ -148,7 +153,10 @@ pub fn build_rootfs_img(
     } else if source.is_dir() {
         source.to_path_buf()
     } else {
-        return Err(Error::Build(format!("Source must be a directory or .tar.gz file: {}", source.display())));
+        return Err(Error::Build(format!(
+            "Source must be a directory or .tar.gz file: {}",
+            source.display()
+        )));
     };
 
     println!("Building UBIFS image...");

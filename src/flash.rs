@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 
 use crate::firmware::{Firmware, FirmwareEntry};
-use crate::usb_protocol::{DeviceCtx, FlashInfo, MAX_LBA_SECTORS};
+use crate::usb_protocol::{Device, FlashInfo, Loader};
 use std::io::{self, Write};
 
 fn print_progress(name: &str, written: u32, total: u32) {
@@ -29,17 +29,14 @@ fn print_progress(name: &str, written: u32, total: u32) {
 }
 
 fn write_partition(
-    dev: &DeviceCtx,
+    dev: &Device<Loader>,
     fw: &Firmware,
     entry: &FirmwareEntry,
     flash_info: &FlashInfo,
 ) -> Result<()> {
     // Check partition fits on flash
     if entry.flash_offset != 0xFFFF_FFFF {
-        let available = u64::from(flash_info
-            .sector_total
-            .saturating_sub(entry.flash_offset))
-            * 512;
+        let available = u64::from(flash_info.sector_total.saturating_sub(entry.flash_offset)) * 512;
         if u64::from(entry.data_size) > available {
             return Err(Error::Firmware(format!(
                 "Partition {} too large for flash",
@@ -48,33 +45,26 @@ fn write_partition(
         }
     }
 
-    #[allow(clippy::cast_possible_truncation)] // Safe: entry.data_size is u32, max 4GB / 512 = 8M sectors fits in u32
-    let sector_count = (entry.data_size as usize).div_ceil(512) as u32;
-
-    // Build sector-aligned buffer (zero-padded)
+    // Build sector-aligned buffer (zero-padded) for write + verify
     let data = fw.entry_data(entry)?;
+    #[allow(clippy::cast_possible_truncation)]
+    // Safe: entry.data_size is u32, max 4GB / 512 = 8M sectors fits in u32
+    let sector_count = (data.len()).div_ceil(512) as u32;
     let mut buf = vec![0u8; sector_count as usize * 512];
     buf[..data.len()].copy_from_slice(data);
 
-    // Write in chunks with progress
-    let mut written: u32 = 0;
-    let mut addr = entry.flash_offset;
-    let mut offset = 0usize;
-    while written < sector_count {
-        #[allow(clippy::cast_possible_truncation)] // Safe: min with MAX_LBA_SECTORS (16384) which fits in u16
-        let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), sector_count - written) as u16;
-        let byte_len = n as usize * 512;
-        dev.write_lba_raw(addr, n, &buf[offset..offset + byte_len])?;
-        written += u32::from(n);
-        addr += u32::from(n);
-        offset += byte_len;
-        print_progress(&entry.name, written, sector_count);
-    }
+    // Write with progress (chunking handled by write_lba)
+    let name = entry.name.clone();
+    dev.write_lba(entry.flash_offset, &buf, |written, total| {
+        print_progress(&name, written, total);
+    })?;
     println!();
 
     // Wait for flash controller to finish background operations before reading back
     for attempt in 1..=30 {
-        if matches!(dev.test_unit_ready(), Ok(true)) { break }
+        if matches!(dev.test_unit_ready(), Ok(true)) {
+            break;
+        }
         if attempt == 30 {
             return Err(Error::Firmware(format!(
                 "Flash controller not ready after writing {}",
@@ -108,7 +98,10 @@ fn write_partition(
     }
     eprintln!(" OK");
 
-    println!("  Done: {} ({} sectors written, verified)", entry.name, sector_count);
+    println!(
+        "  Done: {} ({} sectors written, verified)",
+        entry.name, sector_count
+    );
     Ok(())
 }
 
@@ -116,7 +109,7 @@ fn should_write(entry: &FirmwareEntry) -> bool {
     entry.flash_offset != 0xFFFF_FFFF && entry.data_size != 0 && entry.path != "SELF"
 }
 
-pub fn upgrade_firmware(dev: &DeviceCtx, fw: &Firmware) -> Result<()> {
+pub fn upgrade_firmware(dev: &Device<Loader>, fw: &Firmware) -> Result<()> {
     // Wait for device to be ready (may take a moment after maskrom→loader transition)
     let mut ready = false;
     for attempt in 1..=10 {
@@ -134,7 +127,9 @@ pub fn upgrade_firmware(dev: &DeviceCtx, fw: &Firmware) -> Result<()> {
         }
     }
     if !ready {
-        return Err(Error::Firmware("Device not ready after 10 attempts".to_string()));
+        return Err(Error::Firmware(
+            "Device not ready after 10 attempts".to_string(),
+        ));
     }
 
     let flash_info = dev.read_flash_info()?;

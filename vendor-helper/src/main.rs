@@ -90,7 +90,10 @@ fn vendor_write(id: u16, hex: &str) {
     });
 
     if data.len() > VENDOR_MAX_SIZE {
-        eprintln!("Data too large: {} bytes (max {VENDOR_MAX_SIZE})", data.len());
+        eprintln!(
+            "Data too large: {} bytes (max {VENDOR_MAX_SIZE})",
+            data.len()
+        );
         std::process::exit(1);
     }
 

@@ -70,9 +70,10 @@ fn generate_alpine_dockerfile(
 
     // Set up init system
     if let Some(init) = &config.init
-        && init == "openrc" {
-            dockerfile.push_str(
-                "\n# Configure OpenRC\n\
+        && init == "openrc"
+    {
+        dockerfile.push_str(
+            "\n# Configure OpenRC\n\
                  RUN rc-update add devfs sysinit && \\\n\
                      rc-update add dmesg sysinit && \\\n\
                      rc-update add mdev sysinit && \\\n\
@@ -82,9 +83,9 @@ fn generate_alpine_dockerfile(
                      rc-update add syslog boot && \\\n\
                      rc-update add mount-ro shutdown && \\\n\
                      rc-update add killprocs shutdown && \\\n\
-                     rc-update add savecache shutdown\n"
-            );
-        }
+                     rc-update add savecache shutdown\n",
+        );
+    }
 
     // Final cleanup
     dockerfile.push_str(
@@ -97,7 +98,7 @@ fn generate_alpine_dockerfile(
              --exclude=sys \\\n\
              --exclude=dev \\\n\
              --exclude=run \\\n\
-             .\n"
+             .\n",
     );
 
     dockerfile
@@ -163,13 +164,14 @@ fn generate_ubuntu_dockerfile(
 
     // Set up init system
     if let Some(init) = &config.init
-        && init == "systemd" {
-            dockerfile.push_str(
-                "\n# Configure systemd\n\
+        && init == "systemd"
+    {
+        dockerfile.push_str(
+            "\n# Configure systemd\n\
                  RUN systemctl preset-all && \\\n\
-                     systemctl enable systemd-networkd || true\n"
-            );
-        }
+                     systemctl enable systemd-networkd || true\n",
+        );
+    }
 
     // Final cleanup
     dockerfile.push_str(
@@ -182,7 +184,7 @@ fn generate_ubuntu_dockerfile(
              --exclude=sys \\\n\
              --exclude=dev \\\n\
              --exclude=run \\\n\
-             .\n"
+             .\n",
     );
 
     dockerfile
@@ -197,7 +199,10 @@ pub fn generate_dockerfile(
     match config.rootfs_type.as_str() {
         "alpine" => Ok(generate_alpine_dockerfile(config, overlay_path, scripts)),
         "ubuntu" => Ok(generate_ubuntu_dockerfile(config, overlay_path, scripts)),
-        _ => Err(Error::Build(format!("Unsupported rootfs type: {}", config.rootfs_type))),
+        _ => Err(Error::Build(format!(
+            "Unsupported rootfs type: {}",
+            config.rootfs_type
+        ))),
     }
 }
 
@@ -222,7 +227,11 @@ pub fn build_rootfs_docker(
     // Generate Dockerfile
     let dockerfile_content = generate_dockerfile(
         config,
-        if overlay_exists { overlay_path.as_deref() } else { None },
+        if overlay_exists {
+            overlay_path.as_deref()
+        } else {
+            None
+        },
         &scripts,
     )?;
 
@@ -253,8 +262,12 @@ pub fn build_rootfs_docker(
             if script_path.exists()
                 && let Some(script_name) = script_path.file_name()
             {
-                fs::copy(script_path, scripts_dir.join(script_name))
-                    .map_err(|e| Error::Build(format!("Failed to copy script {}: {e}", script_path.display())))?;
+                fs::copy(script_path, scripts_dir.join(script_name)).map_err(|e| {
+                    Error::Build(format!(
+                        "Failed to copy script {}: {e}",
+                        script_path.display()
+                    ))
+                })?;
             }
         }
     }
@@ -278,11 +291,15 @@ pub fn build_rootfs_docker(
     let build_output = Command::new("docker")
         .arg("buildx")
         .arg("build")
-        .arg("--platform").arg(platform)
-        .arg("--load")  // Load image into Docker daemon for single-platform builds
-        .arg("--cache-from").arg(format!("type=local,src={}", cache_dir.display()))
-        .arg("--cache-to").arg(format!("type=local,dest={}", cache_dir.display()))
-        .arg("-t").arg(&image_tag)
+        .arg("--platform")
+        .arg(platform)
+        .arg("--load") // Load image into Docker daemon for single-platform builds
+        .arg("--cache-from")
+        .arg(format!("type=local,src={}", cache_dir.display()))
+        .arg("--cache-to")
+        .arg(format!("type=local,dest={}", cache_dir.display()))
+        .arg("-t")
+        .arg(&image_tag)
         .arg(temp_dir.path())
         .output()
         .map_err(|e| Error::Build(format!("Failed to execute docker buildx: {e}")))?;
@@ -304,10 +321,14 @@ pub fn build_rootfs_docker(
 
     if !create_output.status.success() {
         let stderr = String::from_utf8_lossy(&create_output.stderr);
-        return Err(Error::Build(format!("Failed to create container: {stderr}")));
+        return Err(Error::Build(format!(
+            "Failed to create container: {stderr}"
+        )));
     }
 
-    let container_id = String::from_utf8_lossy(&create_output.stdout).trim().to_string();
+    let container_id = String::from_utf8_lossy(&create_output.stdout)
+        .trim()
+        .to_string();
 
     // Copy tarball from container
     let copy_output = Command::new("docker")
@@ -338,17 +359,26 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     for entry in fs::read_dir(src)
         .map_err(|e| Error::Build(format!("Failed to read directory {}: {e}", src.display())))?
     {
-        let entry = entry.map_err(|e| Error::Build(format!("Failed to read directory entry: {e}")))?;
+        let entry =
+            entry.map_err(|e| Error::Build(format!("Failed to read directory entry: {e}")))?;
         let entry_path = entry.path();
         let target_path = dst.join(entry.file_name());
 
         // Handle symlinks by copying the link itself, not following it
         if entry_path.is_symlink() {
-            let link_target = fs::read_link(&entry_path)
-                .map_err(|e| Error::Build(format!("Failed to read symlink {}: {e}", entry_path.display())))?;
+            let link_target = fs::read_link(&entry_path).map_err(|e| {
+                Error::Build(format!(
+                    "Failed to read symlink {}: {e}",
+                    entry_path.display()
+                ))
+            })?;
             #[cfg(unix)]
-            std::os::unix::fs::symlink(link_target, &target_path)
-                .map_err(|e| Error::Build(format!("Failed to create symlink {}: {e}", target_path.display())))?;
+            std::os::unix::fs::symlink(link_target, &target_path).map_err(|e| {
+                Error::Build(format!(
+                    "Failed to create symlink {}: {e}",
+                    target_path.display()
+                ))
+            })?;
             #[cfg(not(unix))]
             {
                 // On non-Unix, copy the target file instead of creating a symlink
@@ -360,7 +390,8 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
             continue;
         }
 
-        let ty = entry.file_type()
+        let ty = entry
+            .file_type()
             .map_err(|e| Error::Build(format!("Failed to get file type: {e}")))?;
 
         if ty.is_dir() {

@@ -37,7 +37,7 @@ pub struct KernelConfig {
     pub branch: Option<String>,
     pub tag: Option<String>,
     pub commit: Option<String>,
-    pub path: Option<PathBuf>, // Local path (overrides repo)
+    pub path: Option<PathBuf>,     // Local path (overrides repo)
     pub prebuilt: Option<PathBuf>, // Skip build, use prebuilt
     pub defconfig: Option<String>,
     pub config_fragments: Vec<PathBuf>,
@@ -63,7 +63,7 @@ pub struct RootfsConfig {
     #[facet(rename = "type")]
     pub rootfs_type: String, // "alpine", "ubuntu"
     pub version: Option<String>, // "3.21", "22.04"
-    pub arch: Option<String>, // "armv7", "armhf"
+    pub arch: Option<String>,    // "armv7", "armhf"
     pub packages: Vec<String>,
     pub init: Option<String>, // "openrc", "systemd"
     pub overlay: Option<PathBuf>,
@@ -223,10 +223,7 @@ pub fn init_project_structure(root: &Path) -> std::io::Result<()> {
 
     // Create .gitignore
     let gitignore = root.join(".gitignore");
-    fs::write(
-        gitignore,
-        "build/\noutput/\n.lf-cache/\n*.img\n*.bin\n",
-    )?;
+    fs::write(gitignore, "build/\noutput/\n.lf-cache/\n*.img\n*.bin\n")?;
 
     // Create sample scripts
     let alpine_setup = root.join("scripts/setup-alpine.sh");

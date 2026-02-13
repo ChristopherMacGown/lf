@@ -10,6 +10,7 @@ const LDR_ENTRY_SIZE: usize = 57;
 const DATA_ALIGNMENT: usize = 2048;
 const LOADER_FIX_ALIGNMENT: usize = 512;
 
+/// RKBOOT .ini configuration — all fields parsed from the ini file.
 #[derive(Debug)]
 pub struct RkbootConfig {
     pub chip_name: String,
@@ -18,6 +19,7 @@ pub struct RkbootConfig {
     pub code471_entries: Vec<RkbootEntry>,
     pub code472_entries: Vec<RkbootEntry>,
     pub loader_entries: Vec<RkbootEntry>,
+    #[allow(dead_code)] // Parsed from [OUTPUT] section, we use CLI-specified output path instead
     pub output_path: String,
 }
 
@@ -28,6 +30,7 @@ pub struct RkbootEntry {
 }
 
 /// Parse RKBOOT .ini file
+#[allow(clippy::too_many_lines)]
 pub fn parse_rkboot(path: &Path) -> Result<RkbootConfig> {
     let content = fs::read_to_string(path)
         .map_err(|e| Error::Build(format!("Failed to read RKBOOT file: {e}")))?;
@@ -74,16 +77,31 @@ pub fn parse_rkboot(path: &Path) -> Result<RkbootConfig> {
             }
             "VERSION" => {
                 if key == "MAJOR" {
-                    version_major = value.parse().unwrap_or(1);
+                    match value.parse() {
+                        Ok(v) => version_major = v,
+                        Err(_) => {
+                            eprintln!("Warning: invalid VERSION MAJOR '{value}', defaulting to 1")
+                        }
+                    }
                 } else if key == "MINOR" {
-                    version_minor = value.parse().unwrap_or(0);
+                    match value.parse() {
+                        Ok(v) => version_minor = v,
+                        Err(_) => {
+                            eprintln!("Warning: invalid VERSION MINOR '{value}', defaulting to 0")
+                        }
+                    }
                 }
             }
             "CODE471_OPTION" => {
                 if key.starts_with("Path") {
                     code471_paths.push(value.to_string());
                 } else if key == "Sleep" {
-                    code471_sleep = value.parse().unwrap_or(0);
+                    match value.parse() {
+                        Ok(v) => code471_sleep = v,
+                        Err(_) => {
+                            eprintln!("Warning: invalid CODE471 Sleep '{value}', defaulting to 0")
+                        }
+                    }
                 }
             }
             "CODE472_OPTION" => {
@@ -119,20 +137,18 @@ pub fn parse_rkboot(path: &Path) -> Result<RkbootConfig> {
         });
     }
     for path in code472_paths {
-        code472_entries.push(RkbootEntry {
-            path,
-            sleep: 0,
-        });
+        code472_entries.push(RkbootEntry { path, sleep: 0 });
     }
     // LOADER entries in order (FlashData, Hpmcu, FlashBoot)
     for loader_name in ["FlashData", "Hpmcu", "FlashBoot"] {
         if let Some(path) = loader_map.get(loader_name)
-            && !path.is_empty() {
-                loader_entries.push(RkbootEntry {
-                    path: path.clone(),
-                    sleep: 0,
-                });
-            }
+            && !path.is_empty()
+        {
+            loader_entries.push(RkbootEntry {
+                path: path.clone(),
+                sleep: 0,
+            });
+        }
     }
 
     if chip_name.is_empty() {
@@ -182,11 +198,7 @@ fn entry_name_from_path(path: &str) -> String {
     let name = file_name.split('.').next().unwrap_or(file_name);
 
     // Truncate to 19 chars (20 u16s including null terminator)
-    let truncated = if name.len() > 19 {
-        &name[..19]
-    } else {
-        name
-    };
+    let truncated = if name.len() > 19 { &name[..19] } else { name };
 
     truncated.to_string()
 }
@@ -238,38 +250,262 @@ const fn align_up(size: usize, alignment: usize) -> usize {
 fn boot_crc32(data: &[u8]) -> u32 {
     // CRC32 table from boot_merger.c:33-77
     const CRC_TABLE: [u32; 256] = [
-        0x0000_0000, 0x04C1_1DB7, 0x0982_3B6E, 0x0D43_26D9, 0x1304_76DC, 0x17C5_6B6B, 0x1A86_4DB2, 0x1E47_5005,
-        0x2608_EDB8, 0x22C9_F00F, 0x2F8A_D6D6, 0x2B4B_CB61, 0x350C_9B64, 0x31CD_86D3, 0x3C8E_A00A, 0x384F_BDBD,
-        0x4C11_DB70, 0x48D0_C6C7, 0x4593_E01E, 0x4152_FDA9, 0x5F15_ADAC, 0x5BD4_B01B, 0x5697_96C2, 0x5256_8B75,
-        0x6A19_36C8, 0x6ED8_2B7F, 0x639B_0DA6, 0x675A_1011, 0x791D_4014, 0x7DDC_5DA3, 0x709F_7B7A, 0x745E_66CD,
-        0x9823_B6E0, 0x9CE2_AB57, 0x91A1_8D8E, 0x9560_9039, 0x8B27_C03C, 0x8FE6_DD8B, 0x82A5_FB52, 0x8664_E6E5,
-        0xBE2B_5B58, 0xBAEA_46EF, 0xB7A9_6036, 0xB368_7D81, 0xAD2F_2D84, 0xA9EE_3033, 0xA4AD_16EA, 0xA06C_0B5D,
-        0xD432_6D90, 0xD0F3_7027, 0xDDB0_56FE, 0xD971_4B49, 0xC736_1B4C, 0xC3F7_06FB, 0xCEB4_2022, 0xCA75_3D95,
-        0xF23A_8028, 0xF6FB_9D9F, 0xFBB8_BB46, 0xFF79_A6F1, 0xE13E_F6F4, 0xE5FF_EB43, 0xE8BC_CD9A, 0xEC7D_D02D,
-        0x3486_7077, 0x3047_6DC0, 0x3D04_4B19, 0x39C5_56AE, 0x2782_06AB, 0x2343_1B1C, 0x2E00_3DC5, 0x2AC1_2072,
-        0x128E_9DCF, 0x164F_8078, 0x1B0C_A6A1, 0x1FCD_BB16, 0x018A_EB13, 0x054B_F6A4, 0x0808_D07D, 0x0CC9_CDCA,
-        0x7897_AB07, 0x7C56_B6B0, 0x7115_9069, 0x75D4_8DDE, 0x6B93_DDDB, 0x6F52_C06C, 0x6211_E6B5, 0x66D0_FB02,
-        0x5E9F_46BF, 0x5A5E_5B08, 0x571D_7DD1, 0x53DC_6066, 0x4D9B_3063, 0x495A_2DD4, 0x4419_0B0D, 0x40D8_16BA,
-        0xACA5_C697, 0xA864_DB20, 0xA527_FDF9, 0xA1E6_E04E, 0xBFA1_B04B, 0xBB60_ADFC, 0xB623_8B25, 0xB2E2_9692,
-        0x8AAD_2B2F, 0x8E6C_3698, 0x832F_1041, 0x87EE_0DF6, 0x99A9_5DF3, 0x9D68_4044, 0x902B_669D, 0x94EA_7B2A,
-        0xE0B4_1DE7, 0xE475_0050, 0xE936_2689, 0xEDF7_3B3E, 0xF3B0_6B3B, 0xF771_768C, 0xFA32_5055, 0xFEF3_4DE2,
-        0xC6BC_F05F, 0xC27D_EDE8, 0xCF3E_CB31, 0xCBFF_D686, 0xD5B8_8683, 0xD179_9B34, 0xDC3A_BDED, 0xD8FB_A05A,
-        0x690C_E0EE, 0x6DCD_FD59, 0x608E_DB80, 0x644F_C637, 0x7A08_9632, 0x7EC9_8B85, 0x738A_AD5C, 0x774B_B0EB,
-        0x4F04_0D56, 0x4BC5_10E1, 0x4686_3638, 0x4247_2B8F, 0x5C00_7B8A, 0x58C1_663D, 0x5582_40E4, 0x5143_5D53,
-        0x251D_3B9E, 0x21DC_2629, 0x2C9F_00F0, 0x285E_1D47, 0x3619_4D42, 0x32D8_50F5, 0x3F9B_762C, 0x3B5A_6B9B,
-        0x0315_D626, 0x07D4_CB91, 0x0A97_ED48, 0x0E56_F0FF, 0x1011_A0FA, 0x14D0_BD4D, 0x1993_9B94, 0x1D52_8623,
-        0xED0E_660E, 0xE9CF_7BB9, 0xE48C_5D60, 0xE04D_40D7, 0xFE0A_10D2, 0xFACB_0D65, 0xF788_2BBC, 0xF349_360B,
-        0xCB06_8BB6, 0xCFC7_9601, 0xC284_B0D8, 0xC645_AD6F, 0xD802_FD6A, 0xDCC3_E0DD, 0xD180_C604, 0xD541_DBB3,
-        0xA11F_BD7E, 0xA5DE_A0C9, 0xA89D_8610, 0xAC5C_9BA7, 0xB21B_CBA2, 0xB6DA_D615, 0xBB99_F0CC, 0xBF58_ED7B,
-        0x8717_50C6, 0x83D6_4D71, 0x8E95_6BA8, 0x8A54_761F, 0x9413_261A, 0x90D2_3BAD, 0x9D91_1D74, 0x9950_00C3,
-        0xB5ED_D6D8, 0xB12C_CB6F, 0xBC6F_EDB6, 0xB8AE_F001, 0xA6E9_A004, 0xA228_BDB3, 0xAF6B_9B6A, 0xABAA_86DD,
-        0x93E5_3B60, 0x9724_26D7, 0x9A67_000E, 0x9EA6_1DB9, 0x80E1_4DBC, 0x8420_500B, 0x8963_76D2, 0x8DA2_6B65,
-        0xF9FC_0DA8, 0xFD3D_101F, 0xF07E_36C6, 0xF4BF_2B71, 0xEAF8_7B74, 0xEE39_66C3, 0xE37A_401A, 0xE7BB_5DAD,
-        0xDFF4_E010, 0xDB35_FDA7, 0xD676_DB7E, 0xD2B7_C6C9, 0xCCF0_96CC, 0xC831_8B7B, 0xC572_ADA2, 0xC1B3_B015,
-        0x17CE_B438, 0x130F_A98F, 0x1E4C_8F56, 0x1A8D_92E1, 0x04CA_C2E4, 0x000B_DF53, 0x0D48_F98A, 0x0989_E43D,
-        0x31C6_5980, 0x3507_4437, 0x3844_62EE, 0x3C85_7F59, 0x22C2_2F5C, 0x2603_32EB, 0x2B40_1432, 0x2F81_0985,
-        0x5BDF_6F48, 0x5F1E_72FF, 0x525D_5426, 0x569C_4991, 0x48DB_1994, 0x4C1A_0423, 0x4159_22FA, 0x4598_3F4D,
-        0x7DD7_82F0, 0x7916_9F47, 0x7455_B99E, 0x7094_A429, 0x6ED3_F42C, 0x6A12_E99B, 0x6751_CF42, 0x6390_D2F5,
+        0x0000_0000,
+        0x04C1_1DB7,
+        0x0982_3B6E,
+        0x0D43_26D9,
+        0x1304_76DC,
+        0x17C5_6B6B,
+        0x1A86_4DB2,
+        0x1E47_5005,
+        0x2608_EDB8,
+        0x22C9_F00F,
+        0x2F8A_D6D6,
+        0x2B4B_CB61,
+        0x350C_9B64,
+        0x31CD_86D3,
+        0x3C8E_A00A,
+        0x384F_BDBD,
+        0x4C11_DB70,
+        0x48D0_C6C7,
+        0x4593_E01E,
+        0x4152_FDA9,
+        0x5F15_ADAC,
+        0x5BD4_B01B,
+        0x5697_96C2,
+        0x5256_8B75,
+        0x6A19_36C8,
+        0x6ED8_2B7F,
+        0x639B_0DA6,
+        0x675A_1011,
+        0x791D_4014,
+        0x7DDC_5DA3,
+        0x709F_7B7A,
+        0x745E_66CD,
+        0x9823_B6E0,
+        0x9CE2_AB57,
+        0x91A1_8D8E,
+        0x9560_9039,
+        0x8B27_C03C,
+        0x8FE6_DD8B,
+        0x82A5_FB52,
+        0x8664_E6E5,
+        0xBE2B_5B58,
+        0xBAEA_46EF,
+        0xB7A9_6036,
+        0xB368_7D81,
+        0xAD2F_2D84,
+        0xA9EE_3033,
+        0xA4AD_16EA,
+        0xA06C_0B5D,
+        0xD432_6D90,
+        0xD0F3_7027,
+        0xDDB0_56FE,
+        0xD971_4B49,
+        0xC736_1B4C,
+        0xC3F7_06FB,
+        0xCEB4_2022,
+        0xCA75_3D95,
+        0xF23A_8028,
+        0xF6FB_9D9F,
+        0xFBB8_BB46,
+        0xFF79_A6F1,
+        0xE13E_F6F4,
+        0xE5FF_EB43,
+        0xE8BC_CD9A,
+        0xEC7D_D02D,
+        0x3486_7077,
+        0x3047_6DC0,
+        0x3D04_4B19,
+        0x39C5_56AE,
+        0x2782_06AB,
+        0x2343_1B1C,
+        0x2E00_3DC5,
+        0x2AC1_2072,
+        0x128E_9DCF,
+        0x164F_8078,
+        0x1B0C_A6A1,
+        0x1FCD_BB16,
+        0x018A_EB13,
+        0x054B_F6A4,
+        0x0808_D07D,
+        0x0CC9_CDCA,
+        0x7897_AB07,
+        0x7C56_B6B0,
+        0x7115_9069,
+        0x75D4_8DDE,
+        0x6B93_DDDB,
+        0x6F52_C06C,
+        0x6211_E6B5,
+        0x66D0_FB02,
+        0x5E9F_46BF,
+        0x5A5E_5B08,
+        0x571D_7DD1,
+        0x53DC_6066,
+        0x4D9B_3063,
+        0x495A_2DD4,
+        0x4419_0B0D,
+        0x40D8_16BA,
+        0xACA5_C697,
+        0xA864_DB20,
+        0xA527_FDF9,
+        0xA1E6_E04E,
+        0xBFA1_B04B,
+        0xBB60_ADFC,
+        0xB623_8B25,
+        0xB2E2_9692,
+        0x8AAD_2B2F,
+        0x8E6C_3698,
+        0x832F_1041,
+        0x87EE_0DF6,
+        0x99A9_5DF3,
+        0x9D68_4044,
+        0x902B_669D,
+        0x94EA_7B2A,
+        0xE0B4_1DE7,
+        0xE475_0050,
+        0xE936_2689,
+        0xEDF7_3B3E,
+        0xF3B0_6B3B,
+        0xF771_768C,
+        0xFA32_5055,
+        0xFEF3_4DE2,
+        0xC6BC_F05F,
+        0xC27D_EDE8,
+        0xCF3E_CB31,
+        0xCBFF_D686,
+        0xD5B8_8683,
+        0xD179_9B34,
+        0xDC3A_BDED,
+        0xD8FB_A05A,
+        0x690C_E0EE,
+        0x6DCD_FD59,
+        0x608E_DB80,
+        0x644F_C637,
+        0x7A08_9632,
+        0x7EC9_8B85,
+        0x738A_AD5C,
+        0x774B_B0EB,
+        0x4F04_0D56,
+        0x4BC5_10E1,
+        0x4686_3638,
+        0x4247_2B8F,
+        0x5C00_7B8A,
+        0x58C1_663D,
+        0x5582_40E4,
+        0x5143_5D53,
+        0x251D_3B9E,
+        0x21DC_2629,
+        0x2C9F_00F0,
+        0x285E_1D47,
+        0x3619_4D42,
+        0x32D8_50F5,
+        0x3F9B_762C,
+        0x3B5A_6B9B,
+        0x0315_D626,
+        0x07D4_CB91,
+        0x0A97_ED48,
+        0x0E56_F0FF,
+        0x1011_A0FA,
+        0x14D0_BD4D,
+        0x1993_9B94,
+        0x1D52_8623,
+        0xED0E_660E,
+        0xE9CF_7BB9,
+        0xE48C_5D60,
+        0xE04D_40D7,
+        0xFE0A_10D2,
+        0xFACB_0D65,
+        0xF788_2BBC,
+        0xF349_360B,
+        0xCB06_8BB6,
+        0xCFC7_9601,
+        0xC284_B0D8,
+        0xC645_AD6F,
+        0xD802_FD6A,
+        0xDCC3_E0DD,
+        0xD180_C604,
+        0xD541_DBB3,
+        0xA11F_BD7E,
+        0xA5DE_A0C9,
+        0xA89D_8610,
+        0xAC5C_9BA7,
+        0xB21B_CBA2,
+        0xB6DA_D615,
+        0xBB99_F0CC,
+        0xBF58_ED7B,
+        0x8717_50C6,
+        0x83D6_4D71,
+        0x8E95_6BA8,
+        0x8A54_761F,
+        0x9413_261A,
+        0x90D2_3BAD,
+        0x9D91_1D74,
+        0x9950_00C3,
+        0xB5ED_D6D8,
+        0xB12C_CB6F,
+        0xBC6F_EDB6,
+        0xB8AE_F001,
+        0xA6E9_A004,
+        0xA228_BDB3,
+        0xAF6B_9B6A,
+        0xABAA_86DD,
+        0x93E5_3B60,
+        0x9724_26D7,
+        0x9A67_000E,
+        0x9EA6_1DB9,
+        0x80E1_4DBC,
+        0x8420_500B,
+        0x8963_76D2,
+        0x8DA2_6B65,
+        0xF9FC_0DA8,
+        0xFD3D_101F,
+        0xF07E_36C6,
+        0xF4BF_2B71,
+        0xEAF8_7B74,
+        0xEE39_66C3,
+        0xE37A_401A,
+        0xE7BB_5DAD,
+        0xDFF4_E010,
+        0xDB35_FDA7,
+        0xD676_DB7E,
+        0xD2B7_C6C9,
+        0xCCF0_96CC,
+        0xC831_8B7B,
+        0xC572_ADA2,
+        0xC1B3_B015,
+        0x17CE_B438,
+        0x130F_A98F,
+        0x1E4C_8F56,
+        0x1A8D_92E1,
+        0x04CA_C2E4,
+        0x000B_DF53,
+        0x0D48_F98A,
+        0x0989_E43D,
+        0x31C6_5980,
+        0x3507_4437,
+        0x3844_62EE,
+        0x3C85_7F59,
+        0x22C2_2F5C,
+        0x2603_32EB,
+        0x2B40_1432,
+        0x2F81_0985,
+        0x5BDF_6F48,
+        0x5F1E_72FF,
+        0x525D_5426,
+        0x569C_4991,
+        0x48DB_1994,
+        0x4C1A_0423,
+        0x4159_22FA,
+        0x4598_3F4D,
+        0x7DD7_82F0,
+        0x7916_9F47,
+        0x7455_B99E,
+        0x7094_A429,
+        0x6ED3_F42C,
+        0x6A12_E99B,
+        0x6751_CF42,
+        0x6390_D2F5,
     ];
 
     let mut crc = 0u32;
@@ -282,10 +518,7 @@ fn boot_crc32(data: &[u8]) -> u32 {
 }
 
 /// Build download.bin from RKBOOT config
-pub fn build_download_bin(
-    config: &RkbootConfig,
-    rkbin_base: &Path,
-) -> Result<Vec<u8>> {
+pub fn build_download_bin(config: &RkbootConfig, rkbin_base: &Path) -> Result<Vec<u8>> {
     // Read all data blobs
     let mut code471_data = Vec::new();
     for entry in &config.code471_entries {
@@ -357,8 +590,8 @@ pub fn build_download_bin(
     buf[4..6].copy_from_slice(&(LDR_HEADER_SIZE as u16).to_le_bytes());
 
     // Version (BCD)
-    let version_bcd = u32::from(get_bcd(config.version_major)) << 8
-        | u32::from(get_bcd(config.version_minor));
+    let version_bcd =
+        u32::from(get_bcd(config.version_major)) << 8 | u32::from(get_bcd(config.version_minor));
     buf[6..10].copy_from_slice(&version_bcd.to_le_bytes());
 
     // Merger version
@@ -379,7 +612,8 @@ pub fn build_download_bin(
     buf[21..25].copy_from_slice(&chip_type.to_le_bytes());
 
     // CODE471 info
-    #[allow(clippy::cast_possible_truncation)] // Safe: entry counts < 10, offsets < 1MB, LDR_ENTRY_SIZE is const 57
+    #[allow(clippy::cast_possible_truncation)]
+    // Safe: entry counts < 10, offsets < 1MB, LDR_ENTRY_SIZE is const 57
     {
         buf[25] = code471_num as u8;
         buf[26..30].copy_from_slice(&(code471_offset as u32).to_le_bytes());
@@ -488,10 +722,7 @@ mod tests {
             entry_name_from_path("bin/rv11/rv1106_ddr_924MHz_tb_v1.15.bin"),
             "rv1106_ddr_924MHz_t"
         );
-        assert_eq!(
-            entry_name_from_path("test.bin"),
-            "test"
-        );
+        assert_eq!(entry_name_from_path("test.bin"), "test");
     }
 
     #[test]

@@ -51,8 +51,11 @@ struct AdbMsg {
 
 impl AdbMsg {
     fn new(command: u32, arg0: u32, arg1: u32, data: &[u8]) -> Self {
-        let checksum = data.iter().fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)));
-        #[allow(clippy::cast_possible_truncation)] // Safe: ADB protocol limits payload to MAX_PAYLOAD (4096)
+        let checksum = data
+            .iter()
+            .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)));
+        #[allow(clippy::cast_possible_truncation)]
+        // Safe: ADB protocol limits payload to MAX_PAYLOAD (4096)
         Self {
             command,
             arg0,
@@ -108,24 +111,33 @@ impl AdbMsg {
     }
 }
 
-pub struct AdbConn {
+// Typestate markers (zero-sized types)
+pub struct Disconnected;
+pub struct Connected;
+
+pub struct AdbConn<State = Disconnected> {
     handle: DeviceHandle<Context>,
     iface: u8,
     epin: u8,
     epout: u8,
+    _state: std::marker::PhantomData<State>,
 }
 
-impl AdbConn {
+// Disconnected state: Can open device and connect
+impl AdbConn<Disconnected> {
     /// Find and open an ADB device (VID 0x2207, ADB interface class 0xFF/0x42/0x01).
     pub fn open(path_filter: Option<&str>, serial_filter: Option<&str>) -> Result<Self> {
-        let ctx = Context::new().map_err(|e| Error::Device(format!("Failed to init libusb: {e}")))?;
+        let ctx =
+            Context::new().map_err(|e| Error::Device(format!("Failed to init libusb: {e}")))?;
 
         for device in ctx
             .devices()
             .map_err(|e| Error::Device(format!("Failed to list USB devices: {e}")))?
             .iter()
         {
-            let Ok(desc) = device.device_descriptor() else { continue };
+            let Ok(desc) = device.device_descriptor() else {
+                continue;
+            };
 
             if desc.vendor_id() != ROCKCHIP_VID {
                 continue;
@@ -133,9 +145,10 @@ impl AdbConn {
 
             // Check path filter
             if let Some(path) = path_filter
-                && crate::usb_protocol::usb_path(&device) != path {
-                    continue;
-                }
+                && crate::usb_protocol::usb_path(&device) != path
+            {
+                continue;
+            }
 
             let Ok(handle) = device.open() else { continue };
 
@@ -157,7 +170,9 @@ impl AdbConn {
             }
 
             // Find ADB interface
-            let Ok(config) = device.active_config_descriptor() else { continue };
+            let Ok(config) = device.active_config_descriptor() else {
+                continue;
+            };
 
             for interface in config.interfaces() {
                 for setting in interface.descriptors() {
@@ -185,24 +200,67 @@ impl AdbConn {
                         if handle.kernel_driver_active(iface).unwrap_or(false) {
                             let _ = handle.detach_kernel_driver(iface);
                         }
-                        handle
-                            .claim_interface(iface)
-                            .map_err(|e| Error::Device(format!("Failed to claim ADB interface: {e}")))?;
+                        handle.claim_interface(iface).map_err(|e| {
+                            Error::Device(format!("Failed to claim ADB interface: {e}"))
+                        })?;
 
                         return Ok(Self {
                             handle,
                             iface,
                             epin,
                             epout,
+                            _state: std::marker::PhantomData,
                         });
                     }
                 }
             }
         }
 
-        Err(Error::Device("No ADB device found. Is the device booted and connected?".to_string()))
+        Err(Error::Device(
+            "No ADB device found. Is the device booted and connected?".to_string(),
+        ))
     }
 
+    /// Perform CNXN handshake and transition to Connected state.
+    pub fn connect(self) -> Result<AdbConn<Connected>> {
+        let banner = b"host::\0";
+        let msg = AdbMsg::new(A_CNXN, ADB_VERSION, MAX_PAYLOAD, banner);
+        self.send_msg(&msg, banner)?;
+
+        // The device may send stale WRTE/CLSE from a prior session before
+        // responding with CNXN. Drain until we get it (5 retries = ~10s max).
+        for _ in 0..5 {
+            let (resp, _) = match self.recv_msg(USB_TIMEOUT) {
+                Ok(r) => r,
+                Err(RecvError::Timeout) => continue,
+                Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
+            };
+            if resp.command == A_CNXN {
+                // Drain any remaining stale messages with a short timeout
+                loop {
+                    match self.recv_msg(Duration::from_millis(50)) {
+                        Ok((msg, _)) if msg.command != A_CNXN => {}
+                        _ => break,
+                    }
+                }
+                // Transition to Connected state
+                return Ok(AdbConn {
+                    handle: self.handle,
+                    iface: self.iface,
+                    epin: self.epin,
+                    epout: self.epout,
+                    _state: std::marker::PhantomData,
+                });
+            }
+        }
+        Err(Error::Protocol(
+            "ADB not responding (is adbd running on the device?)".to_string(),
+        ))
+    }
+}
+
+// Methods available in all states
+impl<State> AdbConn<State> {
     fn send_msg(&self, msg: &AdbMsg, data: &[u8]) -> Result<()> {
         let hdr = msg.serialize();
         self.handle
@@ -228,7 +286,8 @@ impl AdbConn {
         }
 
         let msg = AdbMsg::parse(&hdr_buf);
-        msg.validate().map_err(|e| RecvError::Fatal(e.to_string()))?;
+        msg.validate()
+            .map_err(|e| RecvError::Fatal(e.to_string()))?;
 
         let mut payload = Vec::new();
         if msg.data_length > 0 {
@@ -245,35 +304,10 @@ impl AdbConn {
 
         Ok((msg, payload))
     }
+}
 
-    /// Perform CNXN handshake. Drains stale messages from prior sessions.
-    fn connect(&self) -> Result<()> {
-        let banner = b"host::\0";
-        let msg = AdbMsg::new(A_CNXN, ADB_VERSION, MAX_PAYLOAD, banner);
-        self.send_msg(&msg, banner)?;
-
-        // The device may send stale WRTE/CLSE from a prior session before
-        // responding with CNXN. Drain until we get it (5 retries = ~10s max).
-        for _ in 0..5 {
-            let (resp, _) = match self.recv_msg(USB_TIMEOUT) {
-                Ok(r) => r,
-                Err(RecvError::Timeout) => continue,
-                Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
-            };
-            if resp.command == A_CNXN {
-                // Drain any remaining stale messages with a short timeout
-                loop {
-                    match self.recv_msg(Duration::from_millis(50)) {
-                        Ok((msg, _)) if msg.command != A_CNXN => {}
-                        _ => break,
-                    }
-                }
-                return Ok(());
-            }
-        }
-        Err(Error::Protocol("ADB not responding (is adbd running on the device?)".to_string()))
-    }
-
+// Connected state: Can open streams and run commands
+impl AdbConn<Connected> {
     /// Open a named stream, returns (`local_id`, `remote_id`).
     fn open_stream(&self, dest: &str) -> Result<(u32, u32)> {
         let local_id: u32 = 1;
@@ -295,7 +329,9 @@ impl AdbConn {
             match resp.command {
                 A_OKAY if resp.arg1 == local_id => return Ok((local_id, resp.arg0)),
                 A_CLSE if resp.arg1 == local_id => {
-                    return Err(Error::Protocol(format!("Device closed stream '{dest}' immediately")));
+                    return Err(Error::Protocol(format!(
+                        "Device closed stream '{dest}' immediately"
+                    )));
                 }
                 _ => {}
             }
@@ -303,8 +339,8 @@ impl AdbConn {
     }
 
     /// Run a command and collect stdout. Returns output bytes.
+    /// (Connection already established in Connected state)
     pub fn run_command(&self, cmd: &str) -> Result<Vec<u8>> {
-        self.connect()?;
         self.run_command_inner(cmd)
     }
 
@@ -344,7 +380,6 @@ impl AdbConn {
     /// All USB I/O happens on the main thread. A separate thread reads
     /// stdin and sends data via a channel to avoid endpoint races.
     pub fn run_shell(self) -> Result<()> {
-        self.connect()?;
         let (local_id, remote_id) = self.open_stream("shell:")?;
 
         // Enter raw mode only if stdin is a tty
@@ -532,7 +567,9 @@ mod tests {
         assert_eq!(parsed.arg1, 4096);
         assert_eq!(parsed.data_length, 5);
         assert_eq!(parsed.magic, A_CNXN ^ 0xFFFF_FFFF);
-        parsed.validate().expect("CNXN message should pass validation");
+        parsed
+            .validate()
+            .expect("CNXN message should pass validation");
     }
 
     #[test]

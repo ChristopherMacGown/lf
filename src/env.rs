@@ -8,10 +8,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// Generate env.txt content from device profile
-pub fn generate_env_txt(
-    profile: &DeviceProfile,
-    extra_vars: &[(String, String)],
-) -> String {
+pub fn generate_env_txt(profile: &DeviceProfile, extra_vars: &[(String, String)]) -> String {
     let mut lines = Vec::new();
 
     // Boot delay
@@ -24,22 +21,32 @@ pub fn generate_env_txt(
             // Build mtdparts string
             let mut parts = Vec::new();
             for p in profile.partitions {
-                let size = profile.partitions.iter()
+                let size = profile
+                    .partitions
+                    .iter()
                     .find(|n| n.sector_offset > p.sector_offset && n.sector_offset > 0)
-                    .map_or_else(|| match profile.soc {
-                        crate::devices::SocType::RV1103 => {
-                            // 128 MB - current offset
-                            (128 * 1024 * 1024) - (p.sector_offset * 512)
-                        }
-                        crate::devices::SocType::RV1106 => {
-                            // 256 MB - current offset
-                            (256 * 1024 * 1024) - (p.sector_offset * 512)
-                        }
-                    }, |next| (next.sector_offset - p.sector_offset) * 512);
+                    .map_or_else(
+                        || match profile.soc {
+                            crate::devices::SocType::RV1103 => {
+                                // 128 MB - current offset
+                                (128 * 1024 * 1024) - (p.sector_offset * 512)
+                            }
+                            crate::devices::SocType::RV1106 => {
+                                // 256 MB - current offset
+                                (256 * 1024 * 1024) - (p.sector_offset * 512)
+                            }
+                        },
+                        |next| (next.sector_offset - p.sector_offset) * 512,
+                    );
 
                 let size_kb = size / 1024;
                 if p.sector_offset > 0 {
-                    parts.push(format!("{}K@{}K({})", size_kb, (p.sector_offset * 512) / 1024, p.name));
+                    parts.push(format!(
+                        "{}K@{}K({})",
+                        size_kb,
+                        (p.sector_offset * 512) / 1024,
+                        p.name
+                    ));
                 } else {
                     parts.push(format!("{}K({})", size_kb, p.name));
                 }
@@ -50,13 +57,13 @@ pub fn generate_env_txt(
             // Build blkdevparts string - use sizes from spec
             // SD card layout from FIRMWARE_BUILD_SPEC Section 2.3
             let sd_parts = [
-                ("env", 32),          // 32 KB
-                ("idblock", 512),     // 512 KB @ 32K
-                ("uboot", 512),       // 512 KB
-                ("boot", 32768),      // 32 MB
+                ("env", 32),           // 32 KB
+                ("idblock", 512),      // 512 KB @ 32K
+                ("uboot", 512),        // 512 KB
+                ("boot", 32768),       // 32 MB
                 ("oem", 524_288),      // 512 MB
                 ("userdata", 262_144), // 256 MB
-                ("rootfs", 6_291_456),  // 6 GB
+                ("rootfs", 6_291_456), // 6 GB
             ];
 
             let mut parts = Vec::new();
@@ -78,7 +85,8 @@ pub fn generate_env_txt(
     bootargs.push("console=ttyFIQ0,1500000".to_string());
 
     // Find rootfs partition index in the layout (default to 7 if not found)
-    let rootfs_index = profile.partitions
+    let rootfs_index = profile
+        .partitions
         .iter()
         .position(|p| p.name == "rootfs")
         .unwrap_or(7);
@@ -109,11 +117,7 @@ pub fn generate_env_txt(
 }
 
 /// Build env.img using mkenvimage
-pub fn build_env_img(
-    env_txt_content: &str,
-    output_path: &Path,
-    size_bytes: usize,
-) -> Result<()> {
+pub fn build_env_img(env_txt_content: &str, output_path: &Path, size_bytes: usize) -> Result<()> {
     // Write env.txt to temp file
     let temp_dir = std::env::temp_dir();
     let env_txt_path = temp_dir.join("lf_env.txt");
@@ -128,7 +132,11 @@ pub fn build_env_img(
         .arg(output_path)
         .arg(&env_txt_path)
         .output()
-        .map_err(|e| Error::Build(format!("Failed to execute mkenvimage: {e}\nMake sure u-boot-tools is installed")))?;
+        .map_err(|e| {
+            Error::Build(format!(
+                "Failed to execute mkenvimage: {e}\nMake sure u-boot-tools is installed"
+            ))
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

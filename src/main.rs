@@ -170,8 +170,15 @@ fn cmd_build_pack(
     println!("Building firmware from {package_file}");
     println!("  Base directory: {base_dir}");
     if let Some(dev) = device_profile {
-        println!("  Device: {} ({:?}, {:?})", dev.name, dev.soc, dev.boot_medium);
-        println!("  Flash: {} MB", dev.flash_mb.map_or_else(|| "SD Card".to_string(), |m| m.to_string()));
+        println!(
+            "  Device: {} ({:?}, {:?})",
+            dev.name, dev.soc, dev.boot_medium
+        );
+        println!(
+            "  Flash: {} MB",
+            dev.flash_mb
+                .map_or_else(|| "SD Card".to_string(), |m| m.to_string())
+        );
     }
     println!("  Model: {model}");
     println!("  Manufacturer: {manufacturer}");
@@ -204,15 +211,11 @@ fn cmd_build_list_devices() {
     println!("Available device profiles:");
     for device in devices::DEVICES {
         let flash_str = device
-            .flash_mb.map_or_else(|| "SD Card".to_string(), |mb| format!("{mb} MB"));
+            .flash_mb
+            .map_or_else(|| "SD Card".to_string(), |mb| format!("{mb} MB"));
         println!(
             "  {:16} - {:?} {:?}, {} MB RAM, {} flash, {}",
-            device.name,
-            device.soc,
-            device.boot_medium,
-            device.ram_mb,
-            flash_str,
-            device.dts
+            device.name, device.soc, device.boot_medium, device.ram_mb, flash_str, device.dts
         );
     }
 }
@@ -234,7 +237,10 @@ fn cmd_build_loader(rkboot_ini: &str, rkbin_base: &str, output: &str) {
     };
 
     println!("  Chip: {}", config.chip_name);
-    println!("  Version: {}.{}", config.version_major, config.version_minor);
+    println!(
+        "  Version: {}.{}",
+        config.version_major, config.version_minor
+    );
     println!("  CODE471 entries: {}", config.code471_entries.len());
     println!("  CODE472 entries: {}", config.code472_entries.len());
     println!("  LOADER entries: {}", config.loader_entries.len());
@@ -252,7 +258,11 @@ fn cmd_build_loader(rkboot_ini: &str, rkbin_base: &str, output: &str) {
         std::process::exit(1);
     }
 
-    println!("Download loader written to {} ({} bytes)", output, download_data.len());
+    println!(
+        "Download loader written to {} ({} bytes)",
+        output,
+        download_data.len()
+    );
 }
 
 fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String]) {
@@ -320,9 +330,11 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
 
     // Determine which targets to build
     let targets_to_build: Vec<_> = if let Some(name) = target_name {
-        config.targets.iter().filter(|t| {
-            t.name.as_deref() == Some(name) || t.device == name
-        }).collect()
+        config
+            .targets
+            .iter()
+            .filter(|t| t.name.as_deref() == Some(name) || t.device == name)
+            .collect()
     } else {
         config.targets.iter().collect()
     };
@@ -339,8 +351,10 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
     // Get build configuration
     let build_config = config.build;
     let build_dir = project_root.join(
-        build_config.build_dir.as_deref()
-            .unwrap_or(Path::new("build"))
+        build_config
+            .build_dir
+            .as_deref()
+            .unwrap_or(Path::new("build")),
     );
     let output_dir = project_root.join("output");
 
@@ -398,7 +412,10 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
         let rootfs_img = target_build_dir.join("rootfs.img");
 
         // Use Docker to build rootfs
-        let cache_dir = std::env::var("HOME").map_or_else(|_| PathBuf::from("/tmp/lf-cache/docker"), |h| PathBuf::from(h).join(".cache/lf/docker"));
+        let cache_dir = std::env::var("HOME").map_or_else(
+            |_| PathBuf::from("/tmp/lf-cache/docker"),
+            |h| PathBuf::from(h).join(".cache/lf/docker"),
+        );
 
         if let Err(e) = build::docker::build_rootfs_docker(
             rootfs_config,
@@ -510,9 +527,16 @@ fn cmd_build_rootfs(source: &str, device_name: &str, output: &str) {
     println!("Rootfs image written to {output}");
 }
 
-fn open_or_die(path: Option<&str>, serial: Option<&str>) -> usb_protocol::DeviceCtx {
+fn open_loader_or_die(
+    path: Option<&str>,
+    serial: Option<&str>,
+) -> usb_protocol::Device<usb_protocol::Loader> {
     match usb_protocol::open_device(path, serial) {
-        Ok(d) => d,
+        Ok(usb_protocol::OpenedDevice::Loader(d)) => d,
+        Ok(usb_protocol::OpenedDevice::Maskrom(_)) => {
+            eprintln!("Device is in maskrom mode (need loader or running mode)");
+            std::process::exit(1);
+        }
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
@@ -520,11 +544,12 @@ fn open_or_die(path: Option<&str>, serial: Option<&str>) -> usb_protocol::Device
     }
 }
 
-fn print_device(dev: &usb_protocol::DeviceCtx) {
-    let mode = if dev.maskrom { "maskrom" } else { "loader" };
+fn print_device<M: usb_protocol::DeviceMode>(dev: &usb_protocol::Device<M>) {
     println!(
         "Found device: {} (pid=0x{:04x}), mode={}",
-        dev.chip_name, dev.pid, mode
+        dev.chip_name,
+        dev.pid,
+        M::NAME
     );
     println!("Endpoint IN: 0x{:02x}, OUT: 0x{:02x}", dev.epin, dev.epout);
 }
@@ -534,6 +559,15 @@ fn cmd_device_shell(path: Option<&str>, serial: Option<&str>) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+
+    // Connect to establish ADB session
+    let conn = match conn.connect() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Failed to connect: {e}");
             std::process::exit(1);
         }
     };
@@ -548,41 +582,46 @@ fn cmd_flash(file: &str, path: Option<&str>) {
     let fw = load_firmware(file);
     print_firmware_info(&fw);
 
-    let dev = open_or_die(path, None);
-    print_device(&dev);
-
-    let dev = if dev.maskrom {
-        let Some(boot_data) = fw.boot_data() else {
-            eprintln!("Device in maskrom mode but firmware has no boot section");
-            std::process::exit(1);
-        };
-        println!("Device in maskrom mode, uploading boot loader...");
-        if let Err(e) = dev.maskrom_upload(boot_data) {
-            eprintln!("Maskrom upload failed: {e}");
+    let opened = match usb_protocol::open_device(path, None) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
             std::process::exit(1);
         }
-        println!("Boot upload complete, waiting for device...");
-        drop(dev);
+    };
 
-        let dev = match usb_protocol::wait_for_device(path, 10) {
-            Ok(d) => {
-                eprintln!();
-                d
-            }
-            Err(e) => {
-                eprintln!();
-                eprintln!("Failed to re-open device after boot upload: {e}");
+    let dev = match opened {
+        usb_protocol::OpenedDevice::Maskrom(maskrom_dev) => {
+            print_device(&maskrom_dev);
+
+            let Some(boot_data) = fw.boot_data() else {
+                eprintln!("Device in maskrom mode but firmware has no boot section");
+                std::process::exit(1);
+            };
+            println!("Device in maskrom mode, uploading boot loader...");
+            if let Err(e) = maskrom_dev.upload_boot(boot_data) {
+                eprintln!("Maskrom upload failed: {e}");
                 std::process::exit(1);
             }
-        };
-        print_device(&dev);
-        if dev.maskrom {
-            eprintln!("Device still in maskrom mode after boot upload");
-            std::process::exit(1);
+            println!("Boot upload complete, waiting for device...");
+
+            match usb_protocol::wait_for_loader(path, 10) {
+                Ok(d) => {
+                    eprintln!();
+                    print_device(&d);
+                    d
+                }
+                Err(e) => {
+                    eprintln!();
+                    eprintln!("Failed to re-open device after boot upload: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
-        dev
-    } else {
-        dev
+        usb_protocol::OpenedDevice::Loader(dev) => {
+            print_device(&dev);
+            dev
+        }
     };
 
     if let Err(e) = flash::upgrade_firmware(&dev, &fw) {
@@ -592,7 +631,7 @@ fn cmd_flash(file: &str, path: Option<&str>) {
 }
 
 fn cmd_read(sector: u32, count: u32, outfile: &str, path: Option<&str>, serial: Option<&str>) {
-    let dev = open_or_die(path, serial);
+    let dev = open_loader_or_die(path, serial);
     print_device(&dev);
 
     println!("Reading {count} sectors starting at sector {sector}...");
@@ -612,7 +651,7 @@ fn cmd_read(sector: u32, count: u32, outfile: &str, path: Option<&str>, serial: 
 }
 
 fn cmd_erase(sector: u32, count: u32, path: Option<&str>, serial: Option<&str>) {
-    let dev = open_or_die(path, serial);
+    let dev = open_loader_or_die(path, serial);
     print_device(&dev);
 
     println!("Erasing {count} sectors starting at sector {sector}...");
@@ -628,20 +667,18 @@ const SN_ID: u16 = 1;
 fn cmd_serial_read(path: Option<&str>, serial: Option<&str>) {
     // Try loader mode first (single enumeration), fall back to ADB
     match usb_protocol::open_device(path, serial) {
-        Ok(dev) if !dev.maskrom => {
-            match dev.vs_read(SN_ID, 0) {
-                Ok(data) => {
-                    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
-                    let sn = String::from_utf8_lossy(&data[..end]);
-                    println!("{sn}");
-                }
-                Err(e) => {
-                    eprintln!("VS read failed: {e}");
-                    std::process::exit(1);
-                }
+        Ok(usb_protocol::OpenedDevice::Loader(dev)) => match dev.vs_read(SN_ID, 0) {
+            Ok(data) => {
+                let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+                let sn = String::from_utf8_lossy(&data[..end]);
+                println!("{sn}");
             }
-        }
-        Ok(_) => {
+            Err(e) => {
+                eprintln!("VS read failed: {e}");
+                std::process::exit(1);
+            }
+        },
+        Ok(usb_protocol::OpenedDevice::Maskrom(_)) => {
             eprintln!("Device in maskrom mode, cannot read serial (need loader or running)");
             std::process::exit(1);
         }
@@ -654,6 +691,13 @@ fn cmd_serial_read(path: Option<&str>, serial: Option<&str>) {
                     std::process::exit(1);
                 }
             };
+            let conn = match conn.connect() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("Failed to connect: {e}");
+                    std::process::exit(1);
+                }
+            };
             adb_vendor_read(&conn, SN_ID);
         }
     }
@@ -661,14 +705,14 @@ fn cmd_serial_read(path: Option<&str>, serial: Option<&str>) {
 
 fn cmd_serial_write(value: &str, path: Option<&str>, serial: Option<&str>) {
     match usb_protocol::open_device(path, serial) {
-        Ok(dev) if !dev.maskrom => {
+        Ok(usb_protocol::OpenedDevice::Loader(dev)) => {
             if let Err(e) = dev.vs_write(SN_ID, 0, value.as_bytes()) {
                 eprintln!("VS write failed: {e}");
                 std::process::exit(1);
             }
             println!("Serial written: {value}");
         }
-        Ok(_) => {
+        Ok(usb_protocol::OpenedDevice::Maskrom(_)) => {
             eprintln!("Device in maskrom mode, cannot write serial (need loader or running)");
             std::process::exit(1);
         }
@@ -680,6 +724,13 @@ fn cmd_serial_write(value: &str, path: Option<&str>, serial: Option<&str>) {
                     std::process::exit(1);
                 }
             };
+            let conn = match conn.connect() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("Failed to connect: {e}");
+                    std::process::exit(1);
+                }
+            };
             adb_vendor_write(&conn, SN_ID, value);
         }
     }
@@ -687,12 +738,14 @@ fn cmd_serial_write(value: &str, path: Option<&str>, serial: Option<&str>) {
 
 /// Embedded lf-vendor ARM binary for ADB deployment.
 #[cfg(feature = "adb-vendor")]
-const LF_VENDOR_BIN: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/armv7-unknown-linux-musleabihf/release/lf-vendor"));
+const LF_VENDOR_BIN: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/target/armv7-unknown-linux-musleabihf/release/lf-vendor"
+));
 
 const LF_VENDOR_REMOTE: &str = "/tmp/lf-vendor";
 
-fn adb_ensure_helper(conn: &adb::AdbConn) {
+fn adb_ensure_helper(conn: &adb::AdbConn<adb::Connected>) {
     #[cfg(feature = "adb-vendor")]
     {
         if let Err(e) = conn.push_file(LF_VENDOR_BIN, LF_VENDOR_REMOTE) {
@@ -709,7 +762,7 @@ fn adb_ensure_helper(conn: &adb::AdbConn) {
     }
 }
 
-fn adb_vendor_read(conn: &adb::AdbConn, id: u16) {
+fn adb_vendor_read(conn: &adb::AdbConn<adb::Connected>, id: u16) {
     adb_ensure_helper(conn);
     let output = match conn.run_command(&format!("{LF_VENDOR_REMOTE} read {id}")) {
         Ok(o) => o,
@@ -736,7 +789,7 @@ fn adb_vendor_read(conn: &adb::AdbConn, id: u16) {
     }
 }
 
-fn adb_vendor_write(conn: &adb::AdbConn, id: u16, value: &str) {
+fn adb_vendor_write(conn: &adb::AdbConn<adb::Connected>, id: u16, value: &str) {
     adb_ensure_helper(conn);
     let hex = value.as_bytes().iter().fold(String::new(), |mut acc, b| {
         use std::fmt::Write;
@@ -769,7 +822,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 fn cmd_reset(path: Option<&str>, serial: Option<&str>) {
-    let dev = open_or_die(path, serial);
+    let dev = open_loader_or_die(path, serial);
     print_device(&dev);
 
     if let Err(e) = dev.reset_device(0x00) {
@@ -791,7 +844,7 @@ fn build_cli() -> Command {
                 .long("device")
                 .help("Target device by USB port path (from `lf device list`)")
                 .global(true)
-                .value_name("PATH")
+                .value_name("PATH"),
         )
         .subcommand(
             Command::new("init")
@@ -801,38 +854,56 @@ fn build_cli() -> Command {
                     Arg::new("device-profile")
                         .long("profile")
                         .required(true)
-                        .help("Device profile (e.g., pico-pro-max)")
-                )
+                        .help("Device profile (e.g., pico-pro-max)"),
+                ),
         )
         .subcommand(
             Command::new("device")
                 .about("Device management")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
                 .subcommand(Command::new("list").about("List connected Rockchip devices"))
                 .subcommand(
                     Command::new("shell")
                         .about("Open interactive ADB shell")
-                        .arg(Arg::new("serial").long("serial").help("Filter by serial prefix"))
+                        .arg(
+                            Arg::new("serial")
+                                .long("serial")
+                                .help("Filter by serial prefix"),
+                        ),
                 )
                 .subcommand(
                     Command::new("serial")
                         .about("Read or write device serial number (vendor storage)")
-                        .arg(Arg::new("serial").long("serial").help("Filter by serial prefix"))
+                        .subcommand_required(true)
+                        .arg_required_else_help(true)
+                        .arg(
+                            Arg::new("serial")
+                                .long("serial")
+                                .help("Filter by serial prefix"),
+                        )
                         .subcommand(Command::new("read").about("Read serial from vendor storage"))
                         .subcommand(
                             Command::new("write")
                                 .about("Write serial to vendor storage")
-                                .arg(Arg::new("value").required(true).help("Serial number to write"))
-                        )
-                )
+                                .arg(
+                                    Arg::new("value")
+                                        .required(true)
+                                        .help("Serial number to write"),
+                                ),
+                        ),
+                ),
         )
         .subcommand(
             Command::new("firmware")
                 .about("Firmware image inspection")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
                 .subcommand(
                     Command::new("info")
                         .about("Show firmware image contents")
-                        .arg(Arg::new("file").required(true).help("Firmware file path"))
-                )
+                        .arg(Arg::new("file").required(true).help("Firmware file path")),
+                ),
         )
         .subcommand(
             Command::new("build")
@@ -840,166 +911,204 @@ fn build_cli() -> Command {
                 .arg(
                     Arg::new("target")
                         .long("target")
-                        .help("Specific target to build (from lf.toml)")
+                        .help("Specific target to build (from lf.toml)"),
                 )
                 .arg(
                     Arg::new("clean")
                         .long("clean")
                         .action(ArgAction::SetTrue)
-                        .help("Clean build artifacts before building")
+                        .help("Clean build artifacts before building"),
                 )
                 .subcommand(
                     Command::new("pack")
                         .about("Build firmware from package-file")
-                        .arg(Arg::new("package-file").required(true).help("Path to package-file"))
+                        .arg(
+                            Arg::new("package-file")
+                                .required(true)
+                                .help("Path to package-file"),
+                        )
                         .arg(
                             Arg::new("base-dir")
                                 .long("base-dir")
                                 .default_value(".")
-                                .help("Base directory containing image files")
+                                .help("Base directory containing image files"),
                         )
                         .arg(
                             Arg::new("output")
                                 .short('o')
                                 .long("output")
                                 .default_value("update.img")
-                                .help("Output file path")
+                                .help("Output file path"),
                         )
                         .arg(
                             Arg::new("device-profile")
                                 .long("profile")
-                                .help("Device profile name (e.g., pico-pro-max)")
+                                .help("Device profile name (e.g., pico-pro-max)"),
                         )
                         .arg(Arg::new("model").long("model").help("Model name"))
                         .arg(
                             Arg::new("manufacturer")
                                 .long("manufacturer")
                                 .default_value("Luckfox")
-                                .help("Manufacturer name")
+                                .help("Manufacturer name"),
                         )
                         .arg(
                             Arg::new("chip-type")
                                 .long("chip-type")
                                 .value_parser(clap::value_parser!(u32))
-                                .help("Chip type (0x36 for RV1106/RV1103)")
-                        )
+                                .help("Chip type (0x36 for RV1106/RV1103)"),
+                        ),
                 )
                 .subcommand(
                     Command::new("loader")
                         .about("Build download.bin from RKBOOT .ini")
-                        .arg(Arg::new("rkboot-ini").required(true).help("Path to RKBOOT .ini file"))
+                        .arg(
+                            Arg::new("rkboot-ini")
+                                .required(true)
+                                .help("Path to RKBOOT .ini file"),
+                        )
                         .arg(
                             Arg::new("rkbin-base")
                                 .long("rkbin-base")
                                 .default_value(".")
-                                .help("Base directory for rkbin")
+                                .help("Base directory for rkbin"),
                         )
                         .arg(
                             Arg::new("output")
                                 .short('o')
                                 .long("output")
                                 .default_value("download.bin")
-                                .help("Output file path")
-                        )
+                                .help("Output file path"),
+                        ),
                 )
                 .subcommand(
                     Command::new("env")
                         .about("Build env.img (U-Boot environment) for device")
-                        .arg(Arg::new("device").required(true).help("Device profile name"))
+                        .arg(
+                            Arg::new("device")
+                                .required(true)
+                                .help("Device profile name"),
+                        )
                         .arg(
                             Arg::new("output")
                                 .short('o')
                                 .long("output")
                                 .default_value("env.img")
-                                .help("Output file path")
+                                .help("Output file path"),
                         )
                         .arg(
                             Arg::new("var")
                                 .long("var")
                                 .action(ArgAction::Append)
-                                .help("Additional environment variables (KEY=VALUE)")
-                        )
+                                .help("Additional environment variables (KEY=VALUE)"),
+                        ),
                 )
                 .subcommand(
                     Command::new("rootfs")
                         .about("Build rootfs.img from directory or tarball")
-                        .arg(Arg::new("source").required(true).help("Source directory or .tar.gz"))
-                        .arg(Arg::new("device").required(true).help("Device profile name"))
+                        .arg(
+                            Arg::new("source")
+                                .required(true)
+                                .help("Source directory or .tar.gz"),
+                        )
+                        .arg(
+                            Arg::new("device")
+                                .required(true)
+                                .help("Device profile name"),
+                        )
                         .arg(
                             Arg::new("output")
                                 .short('o')
                                 .long("output")
                                 .default_value("rootfs.img")
-                                .help("Output file path")
-                        )
+                                .help("Output file path"),
+                        ),
                 )
-                .subcommand(Command::new("list-devices").about("List available device profiles"))
+                .subcommand(Command::new("list-devices").about("List available device profiles")),
         )
         .subcommand(
             Command::new("flash")
                 .about("Flash firmware to device")
-                .arg(Arg::new("file").required(true).help("Firmware file path"))
+                .arg(Arg::new("file").required(true).help("Firmware file path")),
         )
         .subcommand(
             Command::new("read")
                 .about("Read sectors from flash")
-                .arg(Arg::new("serial").long("serial").help("Filter by serial prefix"))
+                .arg(
+                    Arg::new("serial")
+                        .long("serial")
+                        .help("Filter by serial prefix"),
+                )
                 .arg(
                     Arg::new("sector")
                         .required(true)
                         .value_parser(clap::value_parser!(u32))
-                        .help("Starting sector")
+                        .help("Starting sector"),
                 )
                 .arg(
                     Arg::new("count")
                         .required(true)
                         .value_parser(clap::value_parser!(u32))
-                        .help("Number of sectors")
+                        .help("Number of sectors"),
                 )
-                .arg(Arg::new("outfile").required(true).help("Output file path"))
+                .arg(Arg::new("outfile").required(true).help("Output file path")),
         )
         .subcommand(
             Command::new("erase")
                 .about("Erase sectors on flash")
-                .arg(Arg::new("serial").long("serial").help("Filter by serial prefix"))
+                .arg(
+                    Arg::new("serial")
+                        .long("serial")
+                        .help("Filter by serial prefix"),
+                )
                 .arg(
                     Arg::new("sector")
                         .required(true)
                         .value_parser(clap::value_parser!(u32))
-                        .help("Starting sector")
+                        .help("Starting sector"),
                 )
                 .arg(
                     Arg::new("count")
                         .required(true)
                         .value_parser(clap::value_parser!(u32))
-                        .help("Number of sectors")
-                )
+                        .help("Number of sectors"),
+                ),
         )
         .subcommand(
-            Command::new("reset")
-                .about("Reset device")
-                .arg(Arg::new("serial").long("serial").help("Filter by serial prefix"))
+            Command::new("reset").about("Reset device").arg(
+                Arg::new("serial")
+                    .long("serial")
+                    .help("Filter by serial prefix"),
+            ),
         )
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::expect_used)] // expect() calls guarded by clap required(true)
 fn dispatch(matches: &ArgMatches) {
-    let device = matches.get_one::<String>("device").map(std::string::String::as_str);
+    let device = matches
+        .get_one::<String>("device")
+        .map(std::string::String::as_str);
 
     match matches.subcommand() {
         Some(("init", sub)) => {
             let name = sub.get_one::<String>("name").expect("required by clap");
-            let device_profile = sub.get_one::<String>("device-profile").expect("required by clap");
+            let device_profile = sub
+                .get_one::<String>("device-profile")
+                .expect("required by clap");
             cmd_init(name, device_profile);
         }
         Some(("device", sub)) => match sub.subcommand() {
             Some(("list", _)) => cmd_device_list(),
             Some(("shell", sub)) => {
-                let serial = sub.get_one::<String>("serial").map(std::string::String::as_str);
+                let serial = sub
+                    .get_one::<String>("serial")
+                    .map(std::string::String::as_str);
                 cmd_device_shell(device, serial);
             }
             Some(("serial", sub)) => {
-                let serial = sub.get_one::<String>("serial").map(std::string::String::as_str);
+                let serial = sub
+                    .get_one::<String>("serial")
+                    .map(std::string::String::as_str);
                 match sub.subcommand() {
                     Some(("read", _)) => cmd_serial_read(device, serial),
                     Some(("write", sub)) => {
@@ -1024,50 +1133,67 @@ fn dispatch(matches: &ArgMatches) {
                 // Handle subcommands
                 match sub.subcommand() {
                     Some(("pack", sub)) => {
-                let package_file = sub.get_one::<String>("package-file").expect("required by clap");
-                let base_dir = sub.get_one::<String>("base-dir").expect("required by clap");
-                let output = sub.get_one::<String>("output").expect("required by clap");
-                let device_profile = sub.get_one::<String>("device-profile").map(std::string::String::as_str);
-                let model = sub.get_one::<String>("model").map(std::string::String::as_str);
-                let manufacturer = sub.get_one::<String>("manufacturer").expect("required by clap");
-                let chip_type = sub.get_one::<u32>("chip-type").copied();
-                cmd_build_pack(
-                    package_file,
-                    base_dir,
-                    output,
-                    device_profile,
-                    model,
-                    manufacturer,
-                    chip_type,
-                );
-            }
-            Some(("loader", sub)) => {
-                let rkboot_ini = sub.get_one::<String>("rkboot-ini").expect("required by clap");
-                let rkbin_base = sub.get_one::<String>("rkbin-base").expect("required by clap");
-                let output = sub.get_one::<String>("output").expect("required by clap");
-                cmd_build_loader(rkboot_ini, rkbin_base, output);
-            }
-            Some(("env", sub)) => {
-                let device_name = sub.get_one::<String>("device").expect("required by clap");
-                let output = sub.get_one::<String>("output").expect("required by clap");
-                let extra_vars: Vec<String> = sub
-                    .get_many::<String>("var")
-                    .unwrap_or_default().cloned()
-                    .collect();
-                cmd_build_env(device_name, output, &extra_vars);
-            }
-            Some(("rootfs", sub)) => {
-                let source = sub.get_one::<String>("source").expect("required by clap");
-                let device_name = sub.get_one::<String>("device").expect("required by clap");
-                let output = sub.get_one::<String>("output").expect("required by clap");
-                cmd_build_rootfs(source, device_name, output);
-            }
+                        let package_file = sub
+                            .get_one::<String>("package-file")
+                            .expect("required by clap");
+                        let base_dir = sub.get_one::<String>("base-dir").expect("required by clap");
+                        let output = sub.get_one::<String>("output").expect("required by clap");
+                        let device_profile = sub
+                            .get_one::<String>("device-profile")
+                            .map(std::string::String::as_str);
+                        let model = sub
+                            .get_one::<String>("model")
+                            .map(std::string::String::as_str);
+                        let manufacturer = sub
+                            .get_one::<String>("manufacturer")
+                            .expect("required by clap");
+                        let chip_type = sub.get_one::<u32>("chip-type").copied();
+                        cmd_build_pack(
+                            package_file,
+                            base_dir,
+                            output,
+                            device_profile,
+                            model,
+                            manufacturer,
+                            chip_type,
+                        );
+                    }
+                    Some(("loader", sub)) => {
+                        let rkboot_ini = sub
+                            .get_one::<String>("rkboot-ini")
+                            .expect("required by clap");
+                        let rkbin_base = sub
+                            .get_one::<String>("rkbin-base")
+                            .expect("required by clap");
+                        let output = sub.get_one::<String>("output").expect("required by clap");
+                        cmd_build_loader(rkboot_ini, rkbin_base, output);
+                    }
+                    Some(("env", sub)) => {
+                        let device_name =
+                            sub.get_one::<String>("device").expect("required by clap");
+                        let output = sub.get_one::<String>("output").expect("required by clap");
+                        let extra_vars: Vec<String> = sub
+                            .get_many::<String>("var")
+                            .unwrap_or_default()
+                            .cloned()
+                            .collect();
+                        cmd_build_env(device_name, output, &extra_vars);
+                    }
+                    Some(("rootfs", sub)) => {
+                        let source = sub.get_one::<String>("source").expect("required by clap");
+                        let device_name =
+                            sub.get_one::<String>("device").expect("required by clap");
+                        let output = sub.get_one::<String>("output").expect("required by clap");
+                        cmd_build_rootfs(source, device_name, output);
+                    }
                     Some(("list-devices", _)) => cmd_build_list_devices(),
                     _ => unreachable!(),
                 }
             } else {
                 // No subcommand - run full build from lf.toml
-                let target = sub.get_one::<String>("target").map(std::string::String::as_str);
+                let target = sub
+                    .get_one::<String>("target")
+                    .map(std::string::String::as_str);
                 let clean = sub.get_flag("clean");
                 cmd_build_project(target, clean);
             }
@@ -1077,20 +1203,26 @@ fn dispatch(matches: &ArgMatches) {
             cmd_flash(file, device);
         }
         Some(("read", sub)) => {
-            let serial = sub.get_one::<String>("serial").map(std::string::String::as_str);
+            let serial = sub
+                .get_one::<String>("serial")
+                .map(std::string::String::as_str);
             let sector = *sub.get_one::<u32>("sector").expect("required by clap");
             let count = *sub.get_one::<u32>("count").expect("required by clap");
             let outfile = sub.get_one::<String>("outfile").expect("required by clap");
             cmd_read(sector, count, outfile, device, serial);
         }
         Some(("erase", sub)) => {
-            let serial = sub.get_one::<String>("serial").map(std::string::String::as_str);
+            let serial = sub
+                .get_one::<String>("serial")
+                .map(std::string::String::as_str);
             let sector = *sub.get_one::<u32>("sector").expect("required by clap");
             let count = *sub.get_one::<u32>("count").expect("required by clap");
             cmd_erase(sector, count, device, serial);
         }
         Some(("reset", sub)) => {
-            let serial = sub.get_one::<String>("serial").map(std::string::String::as_str);
+            let serial = sub
+                .get_one::<String>("serial")
+                .map(std::string::String::as_str);
             cmd_reset(device, serial);
         }
         _ => {

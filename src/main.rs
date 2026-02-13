@@ -784,6 +784,8 @@ fn build_cli() -> Command {
     Command::new("lf")
         .about("Luckfox flash tool")
         .version(env!("CARGO_PKG_VERSION"))
+        .subcommand_required(false)
+        .arg_required_else_help(true)
         .arg(
             Arg::new("device")
                 .long("device")

@@ -12,7 +12,6 @@ mod firmware;
 mod flash;
 mod loader;
 mod project;
-mod rc4;
 mod rootfs;
 mod usb_protocol;
 

@@ -95,6 +95,7 @@ impl AdbMsg {
         Ok(())
     }
 
+    #[cfg(test)]
     const fn cmd_name(&self) -> &'static str {
         match self.command {
             A_CNXN => "CNXN",
@@ -307,112 +308,6 @@ impl AdbConn {
         self.run_command_inner(cmd)
     }
 
-    /// Push a file to the device via ADB sync protocol (binary-safe).
-    pub fn push_file(&self, data: &[u8], remote_path: &str) -> Result<()> {
-        self.connect()?;
-        let (local_id, remote_id) = self.open_stream("sync:")?;
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-
-        // SEND: path,mode
-        let path_mode = format!("{remote_path},0755");
-        let mut send_req = Vec::with_capacity(8 + path_mode.len());
-        send_req.extend_from_slice(b"SEND");
-        #[allow(clippy::cast_possible_truncation)] // Safe: path_mode is a file path string, max few KB
-        send_req.extend_from_slice(&(path_mode.len() as u32).to_le_bytes());
-        send_req.extend_from_slice(path_mode.as_bytes());
-        self.sync_wrte(&send_req, local_id, remote_id, deadline)?;
-
-        // DATA chunks (sync header = 8 bytes, fits in MAX_PAYLOAD)
-        let chunk_size = MAX_PAYLOAD as usize - 8;
-        let mut offset = 0;
-        while offset < data.len() {
-            if std::time::Instant::now() >= deadline {
-                return Err(Error::Protocol("Timeout pushing file".to_string()));
-            }
-            let end = std::cmp::min(offset + chunk_size, data.len());
-            let chunk = &data[offset..end];
-            let mut data_msg = Vec::with_capacity(8 + chunk.len());
-            data_msg.extend_from_slice(b"DATA");
-            #[allow(clippy::cast_possible_truncation)] // Safe: chunk bounded by MAX_PAYLOAD - 8 (4088 bytes)
-            data_msg.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-            data_msg.extend_from_slice(chunk);
-            self.sync_wrte(&data_msg, local_id, remote_id, deadline)?;
-            offset = end;
-        }
-
-        // DONE (mtime=0)
-        let mut done_msg = Vec::with_capacity(8);
-        done_msg.extend_from_slice(b"DONE");
-        done_msg.extend_from_slice(&0u32.to_le_bytes());
-        self.sync_wrte(&done_msg, local_id, remote_id, deadline)?;
-
-        // Read sync response (OKAY or FAIL) from device WRTE
-        loop {
-            if std::time::Instant::now() >= deadline {
-                return Err(Error::Protocol("Timeout waiting for sync response".to_string()));
-            }
-            let (msg, payload) = match self.recv_msg(USB_TIMEOUT) {
-                Ok(r) => r,
-                Err(RecvError::Timeout) => continue,
-                Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
-            };
-            match msg.command {
-                A_WRTE => {
-                    let okay = AdbMsg::new(A_OKAY, local_id, remote_id, &[]);
-                    self.send_msg(&okay, &[])?;
-                    if payload.len() >= 4 {
-                        if &payload[..4] == b"OKAY" {
-                            break;
-                        } else if &payload[..4] == b"FAIL" && payload.len() >= 8 {
-                            let msg_len =
-                                u32::from_le_bytes(payload[4..8].try_into()?) as usize;
-                            let err = String::from_utf8_lossy(
-                                &payload[8..std::cmp::min(8 + msg_len, payload.len())],
-                            );
-                            return Err(Error::Protocol(format!("Sync push failed: {err}")));
-                        }
-                    }
-                }
-                A_CLSE => return Err(Error::Protocol("Device closed sync stream".to_string())),
-                _ => {}
-            }
-        }
-
-        // Close sync stream
-        let clse = AdbMsg::new(A_CLSE, local_id, remote_id, &[]);
-        let _ = self.send_msg(&clse, &[]);
-
-        Ok(())
-    }
-
-    /// Send a WRTE on the ADB stream and wait for OKAY (with deadline).
-    fn sync_wrte(
-        &self,
-        payload: &[u8],
-        local_id: u32,
-        remote_id: u32,
-        deadline: std::time::Instant,
-    ) -> Result<()> {
-        let wrte = AdbMsg::new(A_WRTE, local_id, remote_id, payload);
-        self.send_msg(&wrte, payload)?;
-        loop {
-            if std::time::Instant::now() >= deadline {
-                return Err(Error::Protocol("Timeout in sync write".to_string()));
-            }
-            let (msg, _) = match self.recv_msg(USB_TIMEOUT) {
-                Ok(r) => r,
-                Err(RecvError::Timeout) => continue,
-                Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
-            };
-            match msg.command {
-                A_OKAY => return Ok(()),
-                A_CLSE => return Err(Error::Protocol("Device closed stream during sync".to_string())),
-                _ => {}
-            }
-        }
-    }
-
     /// Run a command on an already-connected session. Collects stdout.
     fn run_command_inner(&self, cmd: &str) -> Result<Vec<u8>> {
         let (local_id, remote_id) = self.open_stream(&format!("shell:{cmd}"))?;
@@ -435,7 +330,7 @@ impl AdbConn {
                     self.send_msg(&okay, &[])?;
                 }
                 A_CLSE => break,
-                A_OKAY | _ => {}
+                _ => {}
             }
         }
 

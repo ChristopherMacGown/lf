@@ -9,10 +9,6 @@ pub const RKFW_HEADER_SIZE: usize = 102; // 0x66
 pub const RKAF_HEADER_SIZE: usize = 140; // 0x8C
 pub const RKAF_ENTRY_SIZE: usize = 112; // 0x70
 
-fn read_le16(data: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([data[off], data[off + 1]])
-}
-
 fn read_le32(data: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
 }

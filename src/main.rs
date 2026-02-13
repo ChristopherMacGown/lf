@@ -7,6 +7,7 @@ mod build;
 mod crc16;
 mod devices;
 mod env;
+mod error;
 mod firmware;
 mod flash;
 mod loader;
@@ -736,7 +737,11 @@ fn adb_vendor_read(conn: &adb::AdbConn, id: u16) {
 
 fn adb_vendor_write(conn: &adb::AdbConn, id: u16, value: &str) {
     adb_ensure_helper(conn);
-    let hex: String = value.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let hex = value.as_bytes().iter().fold(String::new(), |mut acc, b| {
+        use std::fmt::Write;
+        let _ = write!(acc, "{b:02x}");
+        acc
+    });
     let output = match conn.run_command(&format!("{LF_VENDOR_REMOTE} write {id} {hex}")) {
         Ok(o) => o,
         Err(e) => {
@@ -973,7 +978,7 @@ fn build_cli() -> Command {
         )
 }
 
-fn dispatch(matches: ArgMatches) {
+fn dispatch(matches: &ArgMatches) {
     let device = matches.get_one::<String>("device").map(std::string::String::as_str);
 
     match matches.subcommand() {
@@ -1092,5 +1097,5 @@ fn dispatch(matches: ArgMatches) {
 
 fn main() {
     let matches = build_cli().get_matches();
-    dispatch(matches);
+    dispatch(&matches);
 }

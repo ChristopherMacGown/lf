@@ -1,5 +1,7 @@
 // Firmware image parsing (RKFW / RKAF formats)
 
+use crate::error::{Error, Result};
+
 use std::fs;
 use std::path::Path;
 
@@ -67,20 +69,20 @@ impl Firmware {
     }
 }
 
-pub fn parse_firmware(path: &Path) -> Result<Firmware, String> {
+pub fn parse_firmware(path: &Path) -> Result<Firmware> {
     let data = fs::read(path).map_err(|e| format!("Failed to read firmware file: {e}"))?;
     parse_firmware_data(data)
 }
 
-fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware, String> {
+fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware> {
     if data.len() < 4 {
-        return Err("Firmware file too small".to_string());
+        return Err(Error::Firmware("Firmware file too small".to_string()));
     }
 
     let tag = &data[0..4];
     let (boot_range, rkfw_header, rkaf_range) = if tag == b"RKFW" {
         if data.len() < RKFW_HEADER_SIZE {
-            return Err("RKFW header truncated".to_string());
+            return Err(Error::Firmware("RKFW header truncated".to_string()));
         }
         let hdr = RkfwHeader {
             version: read_le32(&data, 0x06),
@@ -94,30 +96,30 @@ fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware, String> {
         let bo = hdr.boot_offset as usize;
         let bs = hdr.boot_size as usize;
         if bo + bs > data.len() {
-            return Err("RKFW boot section extends past end of file".to_string());
+            return Err(Error::Firmware("RKFW boot section extends past end of file".to_string()));
         }
 
         let fo = hdr.fw_offset as usize;
         let fs = hdr.fw_size as usize;
         if fo + fs > data.len() {
-            return Err("RKFW firmware section extends past end of file".to_string());
+            return Err(Error::Firmware("RKFW firmware section extends past end of file".to_string()));
         }
 
         if fs < 4 || &data[fo..fo + 4] != b"RKAF" {
-            return Err("Embedded RKAF has invalid signature".to_string());
+            return Err(Error::Firmware("Embedded RKAF has invalid signature".to_string()));
         }
 
         (Some(bo..bo + bs), Some(hdr), fo..fo + fs)
     } else if tag == b"RKAF" {
         (None, None, 0..data.len())
     } else {
-        return Err("Invalid firmware file format".to_string());
+        return Err(Error::Firmware("Invalid firmware file format".to_string()));
     };
 
     let rkaf = &data[rkaf_range.clone()];
 
     if rkaf.len() < RKAF_HEADER_SIZE {
-        return Err("RKAF header truncated".to_string());
+        return Err(Error::Firmware("RKAF header truncated".to_string()));
     }
 
     let model = read_cstring(rkaf, 0x08, 64);
@@ -126,11 +128,11 @@ fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware, String> {
 
     let entries_end = RKAF_HEADER_SIZE + entry_count * RKAF_ENTRY_SIZE;
     if entries_end > rkaf.len() {
-        return Err("RKAF entry table extends past end of data".to_string());
+        return Err(Error::Firmware("RKAF entry table extends past end of data".to_string()));
     }
 
     if entry_count == 0 {
-        return Err("Firmware contains no partition entries".to_string());
+        return Err(Error::Firmware("Firmware contains no partition entries".to_string()));
     }
 
     let mut entries = Vec::with_capacity(entry_count);
@@ -256,13 +258,13 @@ mod tests {
     #[test]
     fn error_file_too_small() {
         let err = parse_firmware_data(vec![0; 3]).err().expect("unwrap");
-        assert!(err.contains("too small"), "got: {err}");
+        assert!(matches!(err, Error::Firmware(ref msg) if msg.contains("too small")), "got: {err}");
     }
 
     #[test]
     fn error_invalid_tag() {
         let err = parse_firmware_data(vec![0; 100]).err().expect("unwrap");
-        assert!(err.contains("Invalid firmware"), "got: {err}");
+        assert!(matches!(err, Error::Firmware(ref msg) if msg.contains("Invalid firmware")), "got: {err}");
     }
 
     #[test]
@@ -270,7 +272,7 @@ mod tests {
         let mut data = vec![0u8; 50];
         data[0..4].copy_from_slice(b"RKAF");
         let err = parse_firmware_data(data).err().expect("unwrap");
-        assert!(err.contains("truncated"), "got: {err}");
+        assert!(matches!(err, Error::Firmware(ref msg) if msg.contains("truncated")), "got: {err}");
     }
 
     #[test]
@@ -279,7 +281,7 @@ mod tests {
         data[0..4].copy_from_slice(b"RKAF");
         // entry_count = 0 at 0x88
         let err = parse_firmware_data(data).err().expect("unwrap");
-        assert!(err.contains("no partition"), "got: {err}");
+        assert!(matches!(err, Error::Firmware(ref msg) if msg.contains("no partition")), "got: {err}");
     }
 
     #[test]
@@ -288,7 +290,7 @@ mod tests {
         data[0..4].copy_from_slice(b"RKAF");
         data[0x88..0x8C].copy_from_slice(&100u32.to_le_bytes()); // 100 entries but no space
         let err = parse_firmware_data(data).err().expect("unwrap");
-        assert!(err.contains("extends past"), "got: {err}");
+        assert!(matches!(err, Error::Firmware(ref msg) if msg.contains("entry table")), "got: {err}");
     }
 
     #[test]
@@ -298,7 +300,7 @@ mod tests {
         data[0x19..0x1D].copy_from_slice(&(RKFW_HEADER_SIZE as u32).to_le_bytes());
         data[0x1D..0x21].copy_from_slice(&999999u32.to_le_bytes()); // boot_size way too big
         let err = parse_firmware_data(data).err().expect("unwrap");
-        assert!(err.contains("boot section extends"), "got: {err}");
+        assert!(matches!(err, Error::Firmware(ref msg) if msg.contains("boot")), "got: {err}");
     }
 
     #[test]

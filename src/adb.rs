@@ -4,6 +4,7 @@
 // targeting Rockchip devices (VID 0x2207) running Linux with an ADB gadget.
 // Uses shell v1 (raw stream) — no shell_v2 multiplexing.
 
+use crate::error::{Error, Result};
 use rusb::{Context, DeviceHandle, UsbContext};
 use std::io::{self, Read, Write};
 use std::time::Duration;
@@ -28,6 +29,15 @@ const USB_READ_TIMEOUT: Duration = Duration::from_millis(100);
 enum RecvError {
     Timeout,
     Fatal(String),
+}
+
+impl From<RecvError> for Error {
+    fn from(e: RecvError) -> Self {
+        match e {
+            RecvError::Timeout => Self::Protocol("ADB receive timeout".to_string()),
+            RecvError::Fatal(s) => Self::Protocol(s),
+        }
+    }
 }
 
 /// 24-byte ADB message header (all fields little-endian).
@@ -75,12 +85,12 @@ impl AdbMsg {
         }
     }
 
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self) -> Result<()> {
         if self.command ^ self.magic != 0xFFFFFFFF {
-            return Err(format!(
+            return Err(Error::Protocol(format!(
                 "ADB message magic mismatch: cmd=0x{:08x} magic=0x{:08x}",
                 self.command, self.magic
-            ));
+            )));
         }
         Ok(())
     }
@@ -106,7 +116,7 @@ pub struct AdbConn {
 
 impl AdbConn {
     /// Find and open an ADB device (VID 0x2207, ADB interface class 0xFF/0x42/0x01).
-    pub fn open(path_filter: Option<&str>, serial_filter: Option<&str>) -> Result<Self, String> {
+    pub fn open(path_filter: Option<&str>, serial_filter: Option<&str>) -> Result<Self> {
         let ctx = Context::new().map_err(|e| format!("Failed to init libusb: {e}"))?;
 
         for device in ctx
@@ -204,23 +214,23 @@ impl AdbConn {
             }
         }
 
-        Err("No ADB device found. Is the device booted and connected?".to_string())
+        Err(Error::Device("No ADB device found. Is the device booted and connected?".to_string()))
     }
 
-    fn send_msg(&self, msg: &AdbMsg, data: &[u8]) -> Result<(), String> {
+    fn send_msg(&self, msg: &AdbMsg, data: &[u8]) -> Result<()> {
         let hdr = msg.serialize();
         self.handle
             .write_bulk(self.epout, &hdr, USB_TIMEOUT)
-            .map_err(|e| format!("ADB send header failed: {e}"))?;
+            .map_err(|e| Error::Protocol(format!("ADB send header failed: {e}")))?;
         if !data.is_empty() {
             self.handle
                 .write_bulk(self.epout, data, USB_TIMEOUT)
-                .map_err(|e| format!("ADB send payload failed: {e}"))?;
+                .map_err(|e| Error::Protocol(format!("ADB send payload failed: {e}")))?;
         }
         Ok(())
     }
 
-    fn recv_msg(&self, timeout: Duration) -> Result<(AdbMsg, Vec<u8>), RecvError> {
+    fn recv_msg(&self, timeout: Duration) -> std::result::Result<(AdbMsg, Vec<u8>), RecvError> {
         let mut hdr_buf = [0u8; 24];
         let n = match self.handle.read_bulk(self.epin, &mut hdr_buf, timeout) {
             Ok(n) => n,
@@ -232,7 +242,7 @@ impl AdbConn {
         }
 
         let msg = AdbMsg::parse(&hdr_buf);
-        msg.validate().map_err(RecvError::Fatal)?;
+        msg.validate().map_err(|e| RecvError::Fatal(e.to_string()))?;
 
         let mut payload = Vec::new();
         if msg.data_length > 0 {
@@ -251,7 +261,7 @@ impl AdbConn {
     }
 
     /// Perform CNXN handshake. Drains stale messages from prior sessions.
-    fn connect(&self) -> Result<(), String> {
+    fn connect(&self) -> Result<()> {
         let banner = b"host::\0";
         let msg = AdbMsg::new(A_CNXN, ADB_VERSION, MAX_PAYLOAD, banner);
         self.send_msg(&msg, banner)?;
@@ -262,7 +272,7 @@ impl AdbConn {
             let (resp, _) = match self.recv_msg(USB_TIMEOUT) {
                 Ok(r) => r,
                 Err(RecvError::Timeout) => continue,
-                Err(RecvError::Fatal(e)) => return Err(e),
+                Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
             };
             if resp.command == A_CNXN {
                 // Drain any remaining stale messages with a short timeout
@@ -275,11 +285,11 @@ impl AdbConn {
                 return Ok(());
             }
         }
-        Err("ADB not responding (is adbd running on the device?)".to_string())
+        Err(Error::Protocol("ADB not responding (is adbd running on the device?)".to_string()))
     }
 
     /// Open a named stream, returns (`local_id`, `remote_id`).
-    fn open_stream(&self, dest: &str) -> Result<(u32, u32), String> {
+    fn open_stream(&self, dest: &str) -> Result<(u32, u32)> {
         let local_id: u32 = 1;
         let dest_bytes = format!("{dest}\0");
         let dest_bytes = dest_bytes.as_bytes();
@@ -289,17 +299,17 @@ impl AdbConn {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             if std::time::Instant::now() >= deadline {
-                return Err(format!("Timeout opening stream '{dest}'"));
+                return Err(Error::Protocol(format!("Timeout opening stream '{dest}'")));
             }
             let (resp, _) = match self.recv_msg(USB_TIMEOUT) {
                 Ok(r) => r,
                 Err(RecvError::Timeout) => continue,
-                Err(RecvError::Fatal(e)) => return Err(e),
+                Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
             };
             match resp.command {
                 A_OKAY if resp.arg1 == local_id => return Ok((local_id, resp.arg0)),
                 A_CLSE if resp.arg1 == local_id => {
-                    return Err(format!("Device closed stream '{dest}' immediately"));
+                    return Err(Error::Protocol(format!("Device closed stream '{dest}' immediately")));
                 }
                 _ => continue,
             }
@@ -307,13 +317,13 @@ impl AdbConn {
     }
 
     /// Run a command and collect stdout. Returns output bytes.
-    pub fn run_command(&self, cmd: &str) -> Result<Vec<u8>, String> {
+    pub fn run_command(&self, cmd: &str) -> Result<Vec<u8>> {
         self.connect()?;
         self.run_command_inner(cmd)
     }
 
     /// Push a file to the device via ADB sync protocol (binary-safe).
-    pub fn push_file(&self, data: &[u8], remote_path: &str) -> Result<(), String> {
+    pub fn push_file(&self, data: &[u8], remote_path: &str) -> Result<()> {
         self.connect()?;
         let (local_id, remote_id) = self.open_stream("sync:")?;
 
@@ -332,7 +342,7 @@ impl AdbConn {
         let mut offset = 0;
         while offset < data.len() {
             if std::time::Instant::now() >= deadline {
-                return Err("Timeout pushing file".to_string());
+                return Err(Error::Protocol("Timeout pushing file".to_string()));
             }
             let end = std::cmp::min(offset + chunk_size, data.len());
             let chunk = &data[offset..end];
@@ -353,12 +363,12 @@ impl AdbConn {
         // Read sync response (OKAY or FAIL) from device WRTE
         loop {
             if std::time::Instant::now() >= deadline {
-                return Err("Timeout waiting for sync response".to_string());
+                return Err(Error::Protocol("Timeout waiting for sync response".to_string()));
             }
             let (msg, payload) = match self.recv_msg(USB_TIMEOUT) {
                 Ok(r) => r,
                 Err(RecvError::Timeout) => continue,
-                Err(RecvError::Fatal(e)) => return Err(e),
+                Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
             };
             match msg.command {
                 A_WRTE => {
@@ -369,15 +379,15 @@ impl AdbConn {
                             break;
                         } else if &payload[..4] == b"FAIL" && payload.len() >= 8 {
                             let msg_len =
-                                u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+                                u32::from_le_bytes(payload[4..8].try_into()?) as usize;
                             let err = String::from_utf8_lossy(
                                 &payload[8..std::cmp::min(8 + msg_len, payload.len())],
                             );
-                            return Err(format!("Sync push failed: {err}"));
+                            return Err(Error::Protocol(format!("Sync push failed: {err}")));
                         }
                     }
                 }
-                A_CLSE => return Err("Device closed sync stream".to_string()),
+                A_CLSE => return Err(Error::Protocol("Device closed sync stream".to_string())),
                 _ => {}
             }
         }
@@ -396,40 +406,40 @@ impl AdbConn {
         local_id: u32,
         remote_id: u32,
         deadline: std::time::Instant,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         let wrte = AdbMsg::new(A_WRTE, local_id, remote_id, payload);
         self.send_msg(&wrte, payload)?;
         loop {
             if std::time::Instant::now() >= deadline {
-                return Err("Timeout in sync write".to_string());
+                return Err(Error::Protocol("Timeout in sync write".to_string()));
             }
             let (msg, _) = match self.recv_msg(USB_TIMEOUT) {
                 Ok(r) => r,
                 Err(RecvError::Timeout) => continue,
-                Err(RecvError::Fatal(e)) => return Err(e),
+                Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
             };
             match msg.command {
                 A_OKAY => return Ok(()),
-                A_CLSE => return Err("Device closed stream during sync".to_string()),
+                A_CLSE => return Err(Error::Protocol("Device closed stream during sync".to_string())),
                 _ => {}
             }
         }
     }
 
     /// Run a command on an already-connected session. Collects stdout.
-    fn run_command_inner(&self, cmd: &str) -> Result<Vec<u8>, String> {
+    fn run_command_inner(&self, cmd: &str) -> Result<Vec<u8>> {
         let (local_id, remote_id) = self.open_stream(&format!("shell:{cmd}"))?;
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut output = Vec::new();
         loop {
             if std::time::Instant::now() >= deadline {
-                return Err(format!("Timeout running command: {cmd}"));
+                return Err(Error::Protocol(format!("Timeout running command: {cmd}")));
             }
             let (msg, payload) = match self.recv_msg(USB_TIMEOUT) {
                 Ok(r) => r,
                 Err(RecvError::Timeout) => continue,
-                Err(RecvError::Fatal(e)) => return Err(e),
+                Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
             };
             match msg.command {
                 A_WRTE => {
@@ -452,7 +462,7 @@ impl AdbConn {
     ///
     /// All USB I/O happens on the main thread. A separate thread reads
     /// stdin and sends data via a channel to avoid endpoint races.
-    pub fn run_shell(self) -> Result<(), String> {
+    pub fn run_shell(self) -> Result<()> {
         self.connect()?;
         let (local_id, remote_id) = self.open_stream("shell:")?;
 
@@ -589,7 +599,7 @@ fn is_tty() -> bool {
 }
 
 #[cfg(unix)]
-fn terminal_raw_mode() -> Result<libc::termios, io::Error> {
+fn terminal_raw_mode() -> std::result::Result<libc::termios, io::Error> {
     use std::mem::MaybeUninit;
 
     unsafe {

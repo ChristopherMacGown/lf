@@ -1,5 +1,7 @@
 // High-level flash orchestration
 
+use crate::error::{Error, Result};
+
 use crate::firmware::{Firmware, FirmwareEntry};
 use crate::usb_protocol::{DeviceCtx, FlashInfo};
 use std::io::{self, Write};
@@ -32,7 +34,7 @@ fn write_partition(
     fw: &Firmware,
     entry: &FirmwareEntry,
     flash_info: &FlashInfo,
-) -> Result<(), String> {
+) -> Result<()> {
     // Check partition fits on flash
     if entry.flash_offset != 0xFFFFFFFF {
         let available = u64::from(flash_info
@@ -40,10 +42,10 @@ fn write_partition(
             .saturating_sub(entry.flash_offset))
             * 512;
         if u64::from(entry.data_size) > available {
-            return Err(format!(
+            return Err(Error::Firmware(format!(
                 "Partition {} too large for flash",
                 entry.name
-            ));
+            )));
         }
     }
 
@@ -71,12 +73,12 @@ fn write_partition(
 
     // Wait for flash controller to finish background operations before reading back
     for attempt in 1..=30 {
-        if dev.test_unit_ready() == Ok(true) { break }
+        if matches!(dev.test_unit_ready(), Ok(true)) { break }
         if attempt == 30 {
-            return Err(format!(
+            return Err(Error::Firmware(format!(
                 "Flash controller not ready after writing {}",
                 entry.name
-            ));
+            )));
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
@@ -86,20 +88,20 @@ fn write_partition(
     let _ = io::stderr().flush();
     let readback = dev.read_lba(entry.flash_offset, sector_count)?;
     if readback.len() < buf.len() {
-        return Err(format!(
+        return Err(Error::Firmware(format!(
             "Verification failed for {}: read back {} bytes, expected {}",
             entry.name,
             readback.len(),
             buf.len()
-        ));
+        )));
     }
     if readback[..buf.len()] != buf[..] {
         for (i, (a, b)) in readback.iter().zip(buf.iter()).enumerate() {
             if a != b {
-                return Err(format!(
+                return Err(Error::Firmware(format!(
                     "Verification failed for {}: mismatch at byte {} (read 0x{:02x}, expected 0x{:02x})",
                     entry.name, i, a, b
-                ));
+                )));
             }
         }
     }
@@ -113,7 +115,7 @@ fn should_write(entry: &FirmwareEntry) -> bool {
     entry.flash_offset != 0xFFFFFFFF && entry.data_size != 0 && entry.path != "SELF"
 }
 
-pub fn upgrade_firmware(dev: &DeviceCtx, fw: &Firmware) -> Result<(), String> {
+pub fn upgrade_firmware(dev: &DeviceCtx, fw: &Firmware) -> Result<()> {
     // Wait for device to be ready (may take a moment after maskrom→loader transition)
     let mut ready = false;
     for attempt in 1..=10 {
@@ -131,7 +133,7 @@ pub fn upgrade_firmware(dev: &DeviceCtx, fw: &Firmware) -> Result<(), String> {
         }
     }
     if !ready {
-        return Err("Device not ready after 10 attempts".to_string());
+        return Err(Error::Firmware("Device not ready after 10 attempts".to_string()));
     }
 
     let flash_info = dev.read_flash_info()?;

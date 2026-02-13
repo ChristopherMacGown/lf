@@ -1,5 +1,7 @@
 // U-Boot environment image building
 
+use crate::error::{Error, Result};
+
 use crate::devices::DeviceProfile;
 use std::fs;
 use std::path::Path;
@@ -111,7 +113,7 @@ pub fn build_env_img(
     env_txt_content: &str,
     output_path: &Path,
     size_bytes: usize,
-) -> Result<(), String> {
+) -> Result<()> {
     // Write env.txt to temp file
     let temp_dir = std::env::temp_dir();
     let env_txt_path = temp_dir.join("lf_env.txt");
@@ -130,7 +132,7 @@ pub fn build_env_img(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("mkenvimage failed: {stderr}"));
+        return Err(Error::Config(format!("mkenvimage failed: {stderr}")));
     }
 
     // Clean up temp file

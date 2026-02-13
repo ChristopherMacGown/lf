@@ -2,6 +2,7 @@
 
 pub mod docker;
 
+use crate::error::{Error, Result};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ pub struct PackageEntry {
 /// Parse a Rockchip package-file format.
 /// Each line: "`partition_name`<TAB>`image_path`"
 /// Special entries: "package-file", "bootloader", "parameter"
-pub fn parse_package_file(path: &Path) -> Result<Vec<PackageEntry>, String> {
+pub fn parse_package_file(path: &Path) -> Result<Vec<PackageEntry>> {
     let content = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read package-file: {e}"))?;
 
@@ -31,7 +32,7 @@ pub fn parse_package_file(path: &Path) -> Result<Vec<PackageEntry>, String> {
 
         let parts: Vec<&str> = line.split('\t').collect();
         if parts.len() != 2 {
-            return Err(format!("Invalid package-file line: {line}"));
+            return Err(Error::Build(format!("Invalid package-file line: {line}")));
         }
 
         entries.push(PackageEntry {
@@ -50,9 +51,9 @@ pub fn build_rkaf(
     manufacturer: &str,
     entries: &[(String, PathBuf, u32)], // (name, path, flash_offset)
     base_dir: &Path,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>> {
     if entries.is_empty() {
-        return Err("No partition entries provided".to_string());
+        return Err(Error::Build("No partition entries provided".to_string()));
     }
 
     // Calculate data offset (after header + all entry descriptors)
@@ -142,10 +143,10 @@ pub fn build_rkfw(
     boot_data: &[u8],
     chip_type: u32,
     version: u32,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>> {
     // Validate inputs
     if rkaf_data.len() < 4 || &rkaf_data[0..4] != b"RKAF" {
-        return Err("RKAF data does not have valid signature".to_string());
+        return Err(Error::Build("RKAF data does not have valid signature".to_string()));
     }
 
     let boot_offset = RKFW_HEADER_SIZE;
@@ -211,7 +212,7 @@ pub fn build_firmware_from_package(
     manufacturer: &str,
     chip_type: u32,
     partition_offsets: Option<&std::collections::HashMap<String, u32>>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>> {
     let entries = parse_package_file(package_file)?;
 
     // Find special entries

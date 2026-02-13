@@ -1,5 +1,7 @@
 // Firmware project management (lf.toml configuration)
 
+use crate::error::{Error, Result};
+
 use facet::Facet;
 use std::collections::HashMap;
 use std::fs;
@@ -108,12 +110,12 @@ impl Default for BuildConfig {
 }
 
 /// Load project configuration from lf.toml
-pub fn load_config(path: &Path) -> Result<ProjectConfig, String> {
+pub fn load_config(path: &Path) -> Result<ProjectConfig> {
     let content = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        .map_err(|e| Error::Config(format!("Failed to read {}: {e}", path.display())))?;
 
     facet_toml::from_str(&content)
-        .map_err(|e| format!("Failed to parse {}: {e}", path.display()))
+        .map_err(|e| Error::Config(format!("Failed to parse {}: {e}", path.display())))
 }
 
 /// Find lf.toml in current directory or parents

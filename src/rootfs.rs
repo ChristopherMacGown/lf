@@ -1,5 +1,7 @@
 // UBI/UBIFS rootfs image building
 
+use crate::error::{Error, Result};
+
 use crate::devices::DeviceProfile;
 use std::fs;
 use std::path::Path;
@@ -23,7 +25,7 @@ pub fn build_ubifs(
     source_dir: &Path,
     output_path: &Path,
     max_leb_count: u32,
-) -> Result<(), String> {
+) -> Result<()> {
     let output = Command::new("mkfs.ubifs")
         .arg("-x").arg("lzo")                           // LZO compression
         .arg("-e").arg(format!("{NAND_LEB_SIZE}"))   // LEB size
@@ -38,7 +40,7 @@ pub fn build_ubifs(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("mkfs.ubifs failed: {stderr}"));
+        return Err(Error::Build(format!("mkfs.ubifs failed: {stderr}")));
     }
 
     Ok(())
@@ -49,7 +51,7 @@ pub fn build_ubi(
     ubifs_path: &Path,
     output_path: &Path,
     vol_name: &str,
-) -> Result<(), String> {
+) -> Result<()> {
     // Create ubinize config
     let temp_dir = std::env::temp_dir();
     let ubinize_cfg = temp_dir.join("lf_ubinize.cfg");
@@ -82,7 +84,7 @@ pub fn build_ubi(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("ubinize failed: {stderr}"));
+        return Err(Error::Build(format!("ubinize failed: {stderr}")));
     }
 
     // Clean up temp file
@@ -92,7 +94,7 @@ pub fn build_ubi(
 }
 
 /// Extract tarball to temporary directory
-pub fn extract_tarball(tarball: &Path, dest_dir: &Path) -> Result<(), String> {
+pub fn extract_tarball(tarball: &Path, dest_dir: &Path) -> Result<()> {
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Failed to create extraction directory: {e}"))?;
 
@@ -106,7 +108,7 @@ pub fn extract_tarball(tarball: &Path, dest_dir: &Path) -> Result<(), String> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("tar extraction failed: {stderr}"));
+        return Err(Error::Build(format!("tar extraction failed: {stderr}")));
     }
 
     Ok(())
@@ -117,7 +119,7 @@ pub fn build_rootfs_img(
     source: &Path,
     output_path: &Path,
     profile: &DeviceProfile,
-) -> Result<(), String> {
+) -> Result<()> {
     // Check platform
     #[cfg(target_os = "macos")]
     {
@@ -147,7 +149,7 @@ pub fn build_rootfs_img(
     } else if source.is_dir() {
         source.to_path_buf()
     } else {
-        return Err(format!("Source must be a directory or .tar.gz file: {}", source.display()));
+        return Err(Error::Build(format!("Source must be a directory or .tar.gz file: {}", source.display())));
     };
 
     println!("Building UBIFS image...");

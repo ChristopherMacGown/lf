@@ -1,5 +1,6 @@
 // Docker-based rootfs building with layer caching
 
+use crate::error::{Error, Result};
 use crate::project::RootfsConfig;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -190,11 +191,11 @@ pub fn generate_dockerfile(
     config: &RootfsConfig,
     overlay_path: Option<&Path>,
     scripts: &[PathBuf],
-) -> Result<String, String> {
+) -> Result<String> {
     match config.rootfs_type.as_str() {
         "alpine" => Ok(generate_alpine_dockerfile(config, overlay_path, scripts)),
         "ubuntu" => Ok(generate_ubuntu_dockerfile(config, overlay_path, scripts)),
-        _ => Err(format!("Unsupported rootfs type: {}", config.rootfs_type)),
+        _ => Err(Error::Build(format!("Unsupported rootfs type: {}", config.rootfs_type))),
     }
 }
 
@@ -204,7 +205,7 @@ pub fn build_rootfs_docker(
     project_root: &Path,
     output_tarball: &Path,
     cache_dir: &Path,
-) -> Result<(), String> {
+) -> Result<()> {
     // Resolve overlay path
     let overlay_path = config.overlay.as_ref().map(|p| project_root.join(p));
     let overlay_exists = overlay_path.as_ref().is_some_and(|p| p.exists());
@@ -289,7 +290,7 @@ pub fn build_rootfs_docker(
     if !build_output.status.success() {
         let stderr = String::from_utf8_lossy(&build_output.stderr);
         let _ = fs::remove_dir_all(temp_dir);
-        return Err(format!("Docker build failed: {stderr}"));
+        return Err(Error::Build(format!("Docker build failed: {stderr}")));
     }
 
     // Extract rootfs tarball from container
@@ -305,7 +306,7 @@ pub fn build_rootfs_docker(
     if !create_output.status.success() {
         let stderr = String::from_utf8_lossy(&create_output.stderr);
         let _ = fs::remove_dir_all(temp_dir);
-        return Err(format!("Failed to create container: {stderr}"));
+        return Err(Error::Build(format!("Failed to create container: {stderr}")));
     }
 
     let container_id = String::from_utf8_lossy(&create_output.stdout).trim().to_string();
@@ -324,7 +325,7 @@ pub fn build_rootfs_docker(
     if !copy_output.status.success() {
         let stderr = String::from_utf8_lossy(&copy_output.stderr);
         let _ = fs::remove_dir_all(temp_dir);
-        return Err(format!("Failed to extract rootfs: {stderr}"));
+        return Err(Error::Build(format!("Failed to extract rootfs: {stderr}")));
     }
 
     // Clean up temp directory
@@ -334,7 +335,7 @@ pub fn build_rootfs_docker(
 }
 
 /// Recursively copy directory
-fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)
         .map_err(|e| format!("Failed to create directory {}: {e}", dst.display()))?;
 

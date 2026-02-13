@@ -1,5 +1,7 @@
 // Boot loader (LDR/download.bin) building — replaces boot_merger
 
+use crate::error::{Error, Result};
+
 use std::fs;
 use std::path::Path;
 
@@ -26,7 +28,7 @@ pub struct RkbootEntry {
 }
 
 /// Parse RKBOOT .ini file
-pub fn parse_rkboot(path: &Path) -> Result<RkbootConfig, String> {
+pub fn parse_rkboot(path: &Path) -> Result<RkbootConfig> {
     let content = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read RKBOOT file: {e}"))?;
 
@@ -134,7 +136,7 @@ pub fn parse_rkboot(path: &Path) -> Result<RkbootConfig, String> {
     }
 
     if chip_name.is_empty() {
-        return Err("RKBOOT missing CHIP_NAME".to_string());
+        return Err(Error::Config("RKBOOT missing CHIP_NAME".to_string()));
     }
 
     Ok(RkbootConfig {
@@ -278,7 +280,7 @@ fn boot_crc32(data: &[u8]) -> u32 {
 pub fn build_download_bin(
     config: &RkbootConfig,
     rkbin_base: &Path,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>> {
     // Read all data blobs
     let mut code471_data = Vec::new();
     for entry in &config.code471_entries {

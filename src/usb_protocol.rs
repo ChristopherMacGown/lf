@@ -1,5 +1,6 @@
 // Rockchip USB protocol implementation (CBW/CSW, bulk transfers, commands)
 
+use crate::error::{Error, Result};
 use rusb::{Context, DeviceHandle, UsbContext};
 use std::time::Duration;
 
@@ -113,18 +114,18 @@ fn build_cbw(
 }
 
 /// Parse a 13-byte CSW, validate signature and tag.
-fn parse_csw(buf: &[u8; 13], expected_tag: u32) -> Result<u8, String> {
+fn parse_csw(buf: &[u8; 13], expected_tag: u32) -> Result<u8> {
     let sig = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
     if sig != CSW_SIGNATURE {
-        return Err(format!(
+        return Err(Error::Protocol(format!(
             "Protocol error: bad CSW signature 0x{sig:08x}, expected 0x{CSW_SIGNATURE:08x}"
-        ));
+        )));
     }
     let tag = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
     if tag != expected_tag {
-        return Err(format!(
+        return Err(Error::Protocol(format!(
             "Protocol error: tag mismatch (got 0x{tag:08x}, expected 0x{expected_tag:08x})"
-        ));
+        )));
     }
     Ok(buf[0x0C])
 }
@@ -133,7 +134,7 @@ impl DeviceCtx {
     /// Claim USB interface 0 for bulk transfers. Must be called before
     /// any bulk I/O (`read_lba`, `write_lba`, etc). Not needed for maskrom
     /// control transfers.
-    pub fn claim_interface(&mut self) -> Result<(), String> {
+    pub fn claim_interface(&self) -> Result<()> {
         if self.handle.kernel_driver_active(0).unwrap_or(false) {
             self.handle
                 .detach_kernel_driver(0)
@@ -146,7 +147,7 @@ impl DeviceCtx {
     }
 
     /// Bulk send with 128 KB chunking. Retries once on timeout.
-    fn bulk_send(&self, data: &[u8]) -> Result<(), String> {
+    fn bulk_send(&self, data: &[u8]) -> Result<()> {
         let mut offset = 0;
         while offset < data.len() {
             let chunk = std::cmp::min(MAX_BULK_CHUNK, data.len() - offset);
@@ -155,7 +156,7 @@ impl DeviceCtx {
                 .write_bulk(self.epout, &data[offset..offset + chunk], TIMEOUT);
             let sent = match result {
                 Ok(0) => {
-                    return Err(format!("Bulk send stalled at offset {offset}"));
+                    return Err(Error::Protocol(format!("Bulk send stalled at offset {offset}")));
                 }
                 Ok(n) => n,
                 Err(rusb::Error::Timeout) => {
@@ -164,7 +165,7 @@ impl DeviceCtx {
                         .write_bulk(self.epout, &data[offset..offset + chunk], TIMEOUT)
                         .map_err(|e| format!("Bulk send failed at offset {offset} after retry: {e}"))?
                 }
-                Err(e) => return Err(format!("Bulk send failed at offset {offset}: {e}")),
+                Err(e) => return Err(Error::Protocol(format!("Bulk send failed at offset {offset}: {e}"))),
             };
             offset += sent;
         }
@@ -173,7 +174,7 @@ impl DeviceCtx {
 
     /// Bulk receive. Stops on short/zero-length packets (end of USB transfer phase).
     /// Returns actual bytes received (may be less than `total`).
-    fn bulk_recv(&self, total: usize) -> Result<Vec<u8>, String> {
+    fn bulk_recv(&self, total: usize) -> Result<Vec<u8>> {
         let mut buf = vec![0u8; total];
         let mut offset = 0;
         while offset < total {
@@ -192,7 +193,7 @@ impl DeviceCtx {
                         .read_bulk(self.epin, &mut buf[offset..], TIMEOUT)
                         .map_err(|e| format!("Bulk recv failed at offset {offset} after retry: {e}"))?
                 }
-                Err(e) => return Err(format!("Bulk recv failed at offset {offset}: {e}")),
+                Err(e) => return Err(Error::Protocol(format!("Bulk recv failed at offset {offset}: {e}"))),
             };
             offset += n;
             // Short or zero-length packet signals end of transfer phase
@@ -204,37 +205,33 @@ impl DeviceCtx {
         Ok(buf)
     }
 
-    fn recv_csw(&self, tag: u32) -> Result<u8, String> {
+    fn recv_csw(&self, tag: u32) -> Result<u8> {
         let csw_buf = self.bulk_recv(13)?;
         if csw_buf.len() < 13 {
-            return Err(format!("Short CSW: got {} bytes, expected 13", csw_buf.len()));
+            return Err(Error::Protocol(format!("Short CSW: got {} bytes, expected 13", csw_buf.len())));
         }
-        let csw_array: [u8; 13] = [
-            csw_buf[0], csw_buf[1], csw_buf[2], csw_buf[3], csw_buf[4], csw_buf[5],
-            csw_buf[6], csw_buf[7], csw_buf[8], csw_buf[9], csw_buf[10], csw_buf[11], csw_buf[12],
-        ];
-        parse_csw(&csw_array, tag)
+        parse_csw(&csw_buf[..13].try_into()?, tag)
     }
 
     /// Send CBW, receive CSW. No data phase.
-    fn execute_nodata(&self, cbw: &[u8; 31], tag: u32) -> Result<u8, String> {
+    fn execute_nodata(&self, cbw: &[u8; 31], tag: u32) -> Result<u8> {
         self.bulk_send(cbw)?;
         self.recv_csw(tag)
     }
 
     /// Send CBW, receive data, receive CSW.
-    fn execute_read(&self, cbw: &[u8; 31], tag: u32, len: usize) -> Result<Vec<u8>, String> {
+    fn execute_read(&self, cbw: &[u8; 31], tag: u32, len: usize) -> Result<Vec<u8>> {
         self.bulk_send(cbw)?;
         let data = self.bulk_recv(len)?;
         let status = self.recv_csw(tag)?;
         if status != 0 {
-            return Err(format!("Command failed with status {status}"));
+            return Err(Error::Protocol(format!("Command failed with status {status}")));
         }
         Ok(data)
     }
 
     /// Send CBW, send data, receive CSW.
-    fn execute_write(&self, cbw: &[u8; 31], tag: u32, data: &[u8]) -> Result<u8, String> {
+    fn execute_write(&self, cbw: &[u8; 31], tag: u32, data: &[u8]) -> Result<u8> {
         self.bulk_send(cbw)?;
         self.bulk_send(data)?;
         self.recv_csw(tag)
@@ -242,14 +239,14 @@ impl DeviceCtx {
 
     // ── Commands ──
 
-    pub fn test_unit_ready(&self) -> Result<bool, String> {
+    pub fn test_unit_ready(&self) -> Result<bool> {
         let tag = gen_tag();
         let cbw = build_cbw(tag, 0, FLAG_IN, 6, 0x00, 0x00, 0, 0);
         let status = self.execute_nodata(&cbw, tag)?;
         Ok(status == 0)
     }
 
-    pub fn read_flash_info(&self) -> Result<FlashInfo, String> {
+    pub fn read_flash_info(&self) -> Result<FlashInfo> {
         let tag = gen_tag();
         let cbw = build_cbw(tag, 11, FLAG_IN, 6, 0x1a, 0x00, 0, 0);
         let data = self.execute_read(&cbw, tag, 512)?;
@@ -264,7 +261,7 @@ impl DeviceCtx {
         })
     }
 
-    pub fn read_capability(&self) -> Result<[u8; 8], String> {
+    pub fn read_capability(&self) -> Result<[u8; 8]> {
         let tag = gen_tag();
         let cbw = build_cbw(tag, 8, FLAG_IN, 6, 0xaa, 0x00, 0, 0);
         let data = self.execute_read(&cbw, tag, 8)?;
@@ -274,7 +271,7 @@ impl DeviceCtx {
     }
 
     /// Read sectors from flash. Automatically chunks to `MAX_LBA_SECTORS`.
-    pub fn read_lba(&self, sector: u32, total_sectors: u32) -> Result<Vec<u8>, String> {
+    pub fn read_lba(&self, sector: u32, total_sectors: u32) -> Result<Vec<u8>> {
         let mut result = Vec::with_capacity(total_sectors as usize * 512);
         let mut remaining = total_sectors;
         let mut addr = sector;
@@ -292,7 +289,7 @@ impl DeviceCtx {
     }
 
     /// Write a single LBA chunk (up to `MAX_LBA_SECTORS`). Retries once on CSW error.
-    pub fn write_lba_raw(&self, sector: u32, count: u16, data: &[u8]) -> Result<(), String> {
+    pub fn write_lba_raw(&self, sector: u32, count: u16, data: &[u8]) -> Result<()> {
         let byte_len = u32::from(count) * 512;
         let tag = gen_tag();
         let cbw = build_cbw(tag, byte_len, FLAG_OUT, 10, 0x15, 0x00, sector, count);
@@ -303,14 +300,14 @@ impl DeviceCtx {
             let cbw = build_cbw(tag, byte_len, FLAG_OUT, 10, 0x15, 0x00, sector, count);
             let status = self.execute_write(&cbw, tag, data)?;
             if status != 0 {
-                return Err(format!("WriteLBA failed at sector {sector} after retry"));
+                return Err(Error::Protocol(format!("WriteLBA failed at sector {sector} after retry")));
             }
         }
         Ok(())
     }
 
     /// Write sectors to flash. Automatically chunks to `MAX_LBA_SECTORS`.
-    pub fn write_lba(&self, sector: u32, data: &[u8]) -> Result<(), String> {
+    pub fn write_lba(&self, sector: u32, data: &[u8]) -> Result<()> {
         let total_sectors = data.len().div_ceil(512) as u16;
         let mut remaining = total_sectors;
         let mut addr = sector;
@@ -329,7 +326,7 @@ impl DeviceCtx {
         Ok(())
     }
 
-    pub fn erase_lba(&self, sector: u32, total_sectors: u32) -> Result<(), String> {
+    pub fn erase_lba(&self, sector: u32, total_sectors: u32) -> Result<()> {
         let mut remaining = total_sectors;
         let mut addr = sector;
         while remaining > 0 {
@@ -338,7 +335,7 @@ impl DeviceCtx {
             let cbw = build_cbw(tag, 0, FLAG_OUT, 10, 0x25, 0x00, addr, n);
             let status = self.execute_nodata(&cbw, tag)?;
             if status != 0 {
-                return Err(format!("EraseLBA failed at sector {addr}"));
+                return Err(Error::Protocol(format!("EraseLBA failed at sector {addr}")));
             }
             addr += u32::from(n);
             remaining -= u32::from(n);
@@ -348,7 +345,7 @@ impl DeviceCtx {
 
     /// Read from vendor storage. Opcode 0x27.
     /// index = item ID (e.g. 1 for `SN_ID`), `vs_type` = 0 for vendor partition.
-    pub fn vs_read(&self, index: u16, vs_type: u16) -> Result<Vec<u8>, String> {
+    pub fn vs_read(&self, index: u16, vs_type: u16) -> Result<Vec<u8>> {
         let tag = gen_tag();
         let address = (u32::from(index) << 16) | u32::from(vs_type);
         let len: u16 = 1024;
@@ -357,31 +354,31 @@ impl DeviceCtx {
     }
 
     /// Write to vendor storage. Opcode 0x26.
-    pub fn vs_write(&self, index: u16, vs_type: u16, data: &[u8]) -> Result<(), String> {
+    pub fn vs_write(&self, index: u16, vs_type: u16, data: &[u8]) -> Result<()> {
         let tag = gen_tag();
         let address = (u32::from(index) << 16) | u32::from(vs_type);
         let len = data.len() as u16;
         let cbw = build_cbw(tag, u32::from(len), FLAG_OUT, 10, 0x26, 0x00, address, len);
         let status = self.execute_write(&cbw, tag, data)?;
         if status != 0 {
-            return Err(format!("VS write failed with status {status}"));
+            return Err(Error::Protocol(format!("VS write failed with status {status}")));
         }
         Ok(())
     }
 
-    pub fn reset_device(&self, subcode: u8) -> Result<(), String> {
+    pub fn reset_device(&self, subcode: u8) -> Result<()> {
         let tag = gen_tag();
         let cbw = build_cbw(tag, 0, FLAG_OUT, 6, 0xff, subcode, 0, 0);
         let status = self.execute_nodata(&cbw, tag)?;
         if status != 0 {
-            return Err("ResetDevice failed".to_string());
+            return Err(Error::Protocol("ResetDevice failed".to_string()));
         }
         Ok(())
     }
 
     /// Send a data section via USB control transfers (maskrom vendor request).
     /// Handles alignment edge case, CRC-16 append, and 4096-byte chunking.
-    fn send_vendor_request(&self, code: u16, data: &[u8]) -> Result<(), String> {
+    fn send_vendor_request(&self, code: u16, data: &[u8]) -> Result<()> {
         use crate::crc16;
 
         let ctrl_timeout = Duration::from_secs(30);
@@ -415,9 +412,9 @@ impl DeviceCtx {
                 .write_control(0x40, 0x0C, 0x0000, code, &buf[total..total + chunk], ctrl_timeout)
                 .map_err(|e| format!("Control transfer failed at offset {total}: {e}"))?;
             if n != chunk {
-                return Err(format!(
+                return Err(Error::Protocol(format!(
                     "Control transfer short write at offset {total}: wrote {n}/{chunk}"
-                ));
+                )));
             }
             total += chunk;
         }
@@ -435,26 +432,26 @@ impl DeviceCtx {
     /// Parses the LDR/BOOT header to extract separate 471 and 472 code
     /// entries, then uploads each via vendor request control transfers.
     /// If ucRc4Flag is set (data is plain), RC4-encrypts before sending.
-    pub fn maskrom_upload(&self, boot_data: &[u8]) -> Result<(), String> {
+    pub fn maskrom_upload(&self, boot_data: &[u8]) -> Result<()> {
         if boot_data.len() < 102 {
-            return Err("Boot data too small for LDR header".to_string());
+            return Err(Error::Protocol("Boot data too small for LDR header".to_string()));
         }
 
         let tag = u32::from_le_bytes([boot_data[0], boot_data[1], boot_data[2], boot_data[3]]);
         if tag != 0x2052444C && tag != 0x544F4F42 {
-            return Err(format!(
+            return Err(Error::Protocol(format!(
                 "Invalid boot header tag: 0x{tag:08x} (expected LDR or BOOT)"
-            ));
+            )));
         }
 
         let entry_471_count = boot_data[25] as usize;
         let entry_471_offset =
-            u32::from_le_bytes([boot_data[26], boot_data[27], boot_data[28], boot_data[29]]) as usize;
+            u32::from_le_bytes(boot_data[26..30].try_into()?) as usize;
         let entry_471_size = boot_data[30] as usize;
 
         let entry_472_count = boot_data[31] as usize;
         let entry_472_offset =
-            u32::from_le_bytes([boot_data[32], boot_data[33], boot_data[34], boot_data[35]]) as usize;
+            u32::from_le_bytes(boot_data[32..36].try_into()?) as usize;
         let entry_472_size = boot_data[36] as usize;
 
         eprintln!(
@@ -486,40 +483,28 @@ impl DeviceCtx {
         table_offset: usize,
         entry_size: usize,
         index: usize,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         let entry_off = table_offset + index * entry_size;
         if entry_off + 57 > boot_data.len() {
-            return Err(format!(
+            return Err(Error::Protocol(format!(
                 "0x{code:04x} entry {index} extends past boot data"
-            ));
+            )));
         }
 
-        let data_offset = u32::from_le_bytes([
-            boot_data[entry_off + 45],
-            boot_data[entry_off + 46],
-            boot_data[entry_off + 47],
-            boot_data[entry_off + 48],
-        ]) as usize;
-        let data_size = u32::from_le_bytes([
-            boot_data[entry_off + 49],
-            boot_data[entry_off + 50],
-            boot_data[entry_off + 51],
-            boot_data[entry_off + 52],
-        ]) as usize;
-        let data_delay = u32::from_le_bytes([
-            boot_data[entry_off + 53],
-            boot_data[entry_off + 54],
-            boot_data[entry_off + 55],
-            boot_data[entry_off + 56],
-        ]);
+        let data_offset =
+            u32::from_le_bytes(boot_data[entry_off + 45..entry_off + 49].try_into()?) as usize;
+        let data_size =
+            u32::from_le_bytes(boot_data[entry_off + 49..entry_off + 53].try_into()?) as usize;
+        let data_delay =
+            u32::from_le_bytes(boot_data[entry_off + 53..entry_off + 57].try_into()?);
 
         if data_size == 0 {
             return Ok(());
         }
         if data_offset + data_size > boot_data.len() {
-            return Err(format!(
+            return Err(Error::Protocol(format!(
                 "0x{code:04x} entry {index} data extends past boot data"
-            ));
+            )));
         }
 
         // Boot data is sent as-is via control transfer. The maskrom ROM
@@ -564,7 +549,7 @@ pub fn usb_path<C: rusb::UsbContext>(device: &rusb::Device<C>) -> String {
     }
 }
 
-pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
+pub fn list_devices() -> Result<Vec<DeviceInfo>> {
     let ctx = Context::new().map_err(|e| format!("Failed to init libusb: {e}"))?;
     let mut devices = Vec::new();
 
@@ -648,7 +633,7 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
 pub fn open_device(
     path_filter: Option<&str>,
     serial_filter: Option<&str>,
-) -> Result<DeviceCtx, String> {
+) -> Result<DeviceCtx> {
     let ctx = Context::new().map_err(|e| format!("Failed to init libusb: {e}"))?;
     let devices = ctx
         .devices()
@@ -685,17 +670,17 @@ pub fn open_device(
         }
         match matches.len() {
             0 => {
-                return Err(format!(
+                return Err(Error::Protocol(format!(
                     "No Rockchip device with serial matching prefix \"{prefix}\""
-                ))
+                )))
             }
             1 => Some(matches.remove(0).0),
             _ => {
                 let serials: Vec<&str> = matches.iter().map(|(_, s)| s.as_str()).collect();
-                return Err(format!(
+                return Err(Error::Protocol(format!(
                     "Serial prefix \"{prefix}\" is ambiguous, matches: {}",
                     serials.join(", ")
-                ));
+                )));
             }
         }
     } else {
@@ -774,7 +759,7 @@ pub fn open_device(
             !bcd_loader && !has_strings
         };
 
-        let mut ctx = DeviceCtx {
+        let ctx = DeviceCtx {
             handle,
             epin,
             epout,
@@ -793,14 +778,14 @@ pub fn open_device(
         return Ok(ctx);
     }
 
-    Err("No Rockchip device found. Is the device connected and in maskrom/loader mode?".to_string())
+    Err(Error::Protocol("No Rockchip device found. Is the device connected and in maskrom/loader mode?".to_string()))
 }
 
 /// Poll USB bus until a maskrom/loader device appears, with timeout.
 pub fn wait_for_device(
     path_filter: Option<&str>,
     timeout_secs: u64,
-) -> Result<DeviceCtx, String> {
+) -> Result<DeviceCtx> {
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut attempt = 0u32;
     loop {
@@ -880,7 +865,7 @@ mod tests {
         buf[0..4].copy_from_slice(&0x00000000u32.to_be_bytes());
         buf[4..8].copy_from_slice(&1u32.to_be_bytes());
         let err = parse_csw(&buf, 1).unwrap_err();
-        assert!(err.contains("bad CSW signature"), "got: {err}");
+        assert!(matches!(err, Error::Protocol(ref msg) if msg.contains("bad CSW signature")), "got: {err}");
     }
 
     #[test]
@@ -889,7 +874,7 @@ mod tests {
         buf[0..4].copy_from_slice(&CSW_SIGNATURE.to_be_bytes());
         buf[4..8].copy_from_slice(&99u32.to_be_bytes());
         let err = parse_csw(&buf, 100).unwrap_err();
-        assert!(err.contains("tag mismatch"), "got: {err}");
+        assert!(matches!(err, Error::Protocol(ref msg) if msg.contains("tag mismatch")), "got: {err}");
     }
 
     #[test]

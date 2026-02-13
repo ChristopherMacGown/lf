@@ -379,7 +379,21 @@ impl AdbConn<Connected> {
     ///
     /// All USB I/O happens on the main thread. A separate thread reads
     /// stdin and sends data via a channel to avoid endpoint races.
+    #[allow(clippy::too_many_lines)]
     pub fn run_shell(self) -> Result<()> {
+        // Shell session state machine.
+        //
+        // Transitions: Active → Pending → Active (normal data flow)
+        //              Active → Draining → Closing (stdin EOF, pipe mode)
+        //              Active → Closing (stdin EOF, tty mode — immediate)
+        //              Any state → break loop (device sends CLSE or fatal error)
+        enum State {
+            Active,
+            Pending,
+            Draining(u32),
+            Closing,
+        }
+
         let (local_id, remote_id) = self.open_stream("shell:")?;
 
         // Enter raw mode only if stdin is a tty
@@ -409,11 +423,8 @@ impl AdbConn<Connected> {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 };
-                if tty {
-                    // In raw mode, check for Ctrl-D (EOT) to close session
-                    if buf[..n].contains(&0x04) {
-                        break;
-                    }
+                if tty && buf[..n].contains(&0x04) {
+                    break;
                 }
                 if tx.send(buf[..n].to_vec()).is_err() {
                     break;
@@ -424,48 +435,54 @@ impl AdbConn<Connected> {
         // Main loop: all USB I/O on this thread
         let stdout = io::stdout();
         let mut stdout = stdout.lock();
-        let mut pending_okay = false; // waiting for OKAY after our WRTE
-        let mut stdin_closed = false;
-        let mut clse_sent = false;
-        let mut idle_count: u32 = 0; // consecutive timeouts after stdin EOF
+        let mut state = State::Active;
 
         loop {
-            // Try to send stdin data if we're not waiting for OKAY
-            if !pending_okay && !stdin_closed {
+            // Try to send stdin data (only when Active — not pending OKAY)
+            if matches!(state, State::Active) {
                 match rx.try_recv() {
                     Ok(data) => {
                         let msg = AdbMsg::new(A_WRTE, local_id, remote_id, &data);
                         if self.send_msg(&msg, &data).is_err() {
                             break;
                         }
-                        pending_okay = true;
+                        state = State::Pending;
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        stdin_closed = true;
+                        if tty {
+                            // TTY mode: close immediately on Ctrl-D / stdin EOF
+                            let clse = AdbMsg::new(A_CLSE, local_id, remote_id, &[]);
+                            let _ = self.send_msg(&clse, &[]);
+                            state = State::Closing;
+                        } else {
+                            // Pipe mode: wait for device output to settle
+                            state = State::Draining(0);
+                        }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
             }
 
-            // After stdin EOF, close the stream. In tty mode (Ctrl-D),
-            // close immediately. In pipe mode, wait for device to go idle
-            // so remaining output can arrive.
-            let idle_threshold = if tty { 0 } else { 10 };
-            if stdin_closed && !pending_okay && !clse_sent && idle_count >= idle_threshold {
+            // Pipe mode: after enough idle timeouts, send CLSE
+            if let State::Draining(n) = state
+                && n >= 10
+            {
                 let clse = AdbMsg::new(A_CLSE, local_id, remote_id, &[]);
                 let _ = self.send_msg(&clse, &[]);
-                clse_sent = true;
+                state = State::Closing;
             }
 
-            // Read from device (short timeout so we can check stdin channel)
+            // Read from device (short timeout so we can poll stdin channel)
             let (msg, payload) = match self.recv_msg(USB_READ_TIMEOUT) {
                 Ok(r) => {
-                    idle_count = 0;
+                    if let State::Draining(_) = state {
+                        state = State::Draining(0);
+                    }
                     r
                 }
                 Err(RecvError::Timeout) => {
-                    if stdin_closed && !pending_okay {
-                        idle_count += 1;
+                    if let State::Draining(n) = state {
+                        state = State::Draining(n + 1);
                     }
                     continue;
                 }
@@ -482,7 +499,9 @@ impl AdbConn<Connected> {
                     }
                 }
                 A_OKAY => {
-                    pending_okay = false;
+                    if matches!(state, State::Pending) {
+                        state = State::Active;
+                    }
                 }
                 A_CLSE => break,
                 _ => {}
@@ -490,7 +509,7 @@ impl AdbConn<Connected> {
         }
 
         // Send CLSE if we haven't already (e.g. device closed first)
-        if !clse_sent {
+        if !matches!(state, State::Closing) {
             let clse = AdbMsg::new(A_CLSE, local_id, remote_id, &[]);
             let _ = self.send_msg(&clse, &[]);
         }

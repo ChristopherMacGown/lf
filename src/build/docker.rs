@@ -259,11 +259,21 @@ pub fn build_rootfs_docker(
     // Build image with buildx and cache
     let image_tag = format!("lf-rootfs-{}:{}", config.rootfs_type, std::process::id());
 
+    // Map architecture to Docker platform
+    let platform = match config.arch.as_deref().unwrap_or("armv7") {
+        "armv7" | "arm" => "linux/arm/v7",
+        "armhf" => "linux/arm/v7",
+        "arm64" | "aarch64" => "linux/arm64",
+        arch => arch, // Pass through for other architectures
+    };
+
     println!("Building Docker image with layer caching...");
+    println!("  Platform: {}", platform);
     let build_output = Command::new("docker")
         .arg("buildx")
         .arg("build")
-        .arg("--platform").arg(format!("linux/{}", config.arch.as_deref().unwrap_or("arm/v7")))
+        .arg("--platform").arg(platform)
+        .arg("--load")  // Load image into Docker daemon for single-platform builds
         .arg("--cache-from").arg(format!("type=local,src={}", cache_dir.display()))
         .arg("--cache-to").arg(format!("type=local,dest={}", cache_dir.display()))
         .arg("-t").arg(&image_tag)

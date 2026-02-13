@@ -1,38 +1,164 @@
 // High-level flash orchestration
 
+use std::borrow::Cow;
+
 use crate::error::{Error, Result};
-
 use crate::firmware::{Firmware, FirmwareEntry};
+use crate::reporter::{Msg, Report, Reportable, Reporter};
 use crate::usb_protocol::{Device, FlashInfo, Loader};
-use std::io::{self, Write};
 
-fn print_progress(name: &str, written: u32, total: u32) {
-    #[allow(clippy::cast_possible_truncation)] // Safe: percentage calculation yields 0-100
-    let pct = if total == 0 {
-        100
-    } else {
-        (u64::from(written) * 100 / u64::from(total)) as u32
-    };
-    let bar_width = 20;
-    let filled = (pct as usize * bar_width / 100).min(bar_width);
-    let empty = bar_width - filled;
-    print!(
-        "\rWriting {} [{}{}] {}% ({}/{} sectors)",
-        name,
-        "=".repeat(filled),
-        " ".repeat(empty),
-        pct,
-        written,
-        total
-    );
-    let _ = io::stdout().flush();
+/// Options controlling flash behaviour.
+pub struct FlashOptions {
+    /// Print what would happen without writing anything.
+    pub dry_run: bool,
+    /// Skip partitions whose on-flash data already matches.
+    pub skip_unchanged: bool,
 }
+
+// ── Domain Reportable types ──
+
+struct FlashGeometry {
+    sector_total: u32,
+    cap: u16,
+}
+
+impl Reportable for FlashGeometry {
+    fn text(&self) -> Cow<'_, str> {
+        format!(
+            "Flash size: {} sectors ({} MB)\nCapabilities: 0x{:04x}",
+            self.sector_total,
+            self.sector_total / 2048,
+            self.cap
+        )
+        .into()
+    }
+}
+
+struct PlanEntry<'a> {
+    name: &'a str,
+    flash_offset: u32,
+    sectors: u32,
+    data_size: u32,
+}
+
+impl Reportable for PlanEntry<'_> {
+    fn text(&self) -> Cow<'_, str> {
+        format!(
+            "  {} at sector 0x{:08x} ({} sectors, {} bytes)",
+            self.name, self.flash_offset, self.sectors, self.data_size
+        )
+        .into()
+    }
+
+    fn json(&self) -> Option<Cow<'_, str>> {
+        Some(
+            format!(
+                "{{\"event\":\"plan\",\"name\":\"{}\",\"offset\":{},\"sectors\":{},\"bytes\":{}}}",
+                self.name, self.flash_offset, self.sectors, self.data_size
+            )
+            .into(),
+        )
+    }
+}
+
+struct PartitionSkip<'a> {
+    name: &'a str,
+}
+
+impl Reportable for PartitionSkip<'_> {
+    fn text(&self) -> Cow<'_, str> {
+        format!("  Skipping {} (unchanged)", self.name).into()
+    }
+
+    fn json(&self) -> Option<Cow<'_, str>> {
+        Some(
+            format!(
+                "{{\"event\":\"skip\",\"name\":\"{}\",\"reason\":\"unchanged\"}}",
+                self.name
+            )
+            .into(),
+        )
+    }
+}
+
+struct WriteProgress<'a> {
+    name: &'a str,
+    written: u32,
+    total: u32,
+}
+
+impl Reportable for WriteProgress<'_> {
+    fn text(&self) -> Cow<'_, str> {
+        #[allow(clippy::cast_possible_truncation)]
+        let pct = if self.total == 0 {
+            100
+        } else {
+            (u64::from(self.written) * 100 / u64::from(self.total)) as u32
+        };
+        let bar_width = 20;
+        let filled = (pct as usize * bar_width / 100).min(bar_width);
+        let empty = bar_width - filled;
+        format!(
+            "Writing {} [{}{}] {}% ({}/{} sectors)",
+            self.name,
+            "=".repeat(filled),
+            " ".repeat(empty),
+            pct,
+            self.written,
+            self.total
+        )
+        .into()
+    }
+}
+
+struct PartitionDone<'a> {
+    name: &'a str,
+    flash_offset: u32,
+    sectors: u32,
+    data_size: u32,
+}
+
+impl Reportable for PartitionDone<'_> {
+    fn text(&self) -> Cow<'_, str> {
+        format!(
+            "  Done: {} ({} sectors written, verified)",
+            self.name, self.sectors
+        )
+        .into()
+    }
+
+    fn json(&self) -> Option<Cow<'_, str>> {
+        Some(
+            format!(
+                "{{\"event\":\"write\",\"name\":\"{}\",\"offset\":{},\"sectors\":{},\"bytes\":{},\"verified\":true}}",
+                self.name, self.flash_offset, self.sectors, self.data_size
+            )
+            .into(),
+        )
+    }
+}
+
+struct FlashComplete;
+
+impl Reportable for FlashComplete {
+    fn text(&self) -> Cow<'_, str> {
+        "Firmware upgrade complete, device resetting".into()
+    }
+
+    fn json(&self) -> Option<Cow<'_, str>> {
+        Some(r#"{"event":"complete","status":"ok"}"#.into())
+    }
+}
+
+// ── Flash logic ──
 
 fn write_partition(
     dev: &Device<Loader>,
     fw: &Firmware,
     entry: &FirmwareEntry,
     flash_info: &FlashInfo,
+    opts: &FlashOptions,
+    reporter: &Reporter,
 ) -> Result<()> {
     // Check partition fits on flash
     if entry.flash_offset != 0xFFFF_FFFF {
@@ -53,12 +179,25 @@ fn write_partition(
     let mut buf = vec![0u8; sector_count as usize * 512];
     buf[..data.len()].copy_from_slice(data);
 
+    // Skip-unchanged: compare on-flash data to new data
+    if opts.skip_unchanged {
+        let existing = dev.read_lba(entry.flash_offset, sector_count)?;
+        if existing.len() >= buf.len() && existing[..buf.len()] == buf[..] {
+            reporter.report(Report::Status(&PartitionSkip { name: &entry.name }));
+            return Ok(());
+        }
+    }
+
     // Write with progress (chunking handled by write_lba)
     let name = entry.name.clone();
     dev.write_lba(entry.flash_offset, &buf, |written, total| {
-        print_progress(&name, written, total);
+        reporter.report(Report::Progress(&WriteProgress {
+            name: &name,
+            written,
+            total,
+        }));
     })?;
-    println!();
+    reporter.report(Report::ProgressDone);
 
     // Wait for flash controller to finish background operations before reading back
     for attempt in 1..=30 {
@@ -75,8 +214,7 @@ fn write_partition(
     }
 
     // Verify: read back and compare
-    eprint!("  Verifying {}...", entry.name);
-    let _ = io::stderr().flush();
+    reporter.inline(&format!("  Verifying {}...", entry.name));
     let readback = dev.read_lba(entry.flash_offset, sector_count)?;
     if readback.len() < buf.len() {
         return Err(Error::Firmware(format!(
@@ -96,12 +234,14 @@ fn write_partition(
             }
         }
     }
-    eprintln!(" OK");
+    reporter.status(" OK");
+    reporter.report(Report::Complete(&PartitionDone {
+        name: &entry.name,
+        flash_offset: entry.flash_offset,
+        sectors: sector_count,
+        data_size: entry.data_size,
+    }));
 
-    println!(
-        "  Done: {} ({} sectors written, verified)",
-        entry.name, sector_count
-    );
     Ok(())
 }
 
@@ -109,7 +249,13 @@ fn should_write(entry: &FirmwareEntry) -> bool {
     entry.flash_offset != 0xFFFF_FFFF && entry.data_size != 0 && entry.path != "SELF"
 }
 
-pub fn upgrade_firmware(dev: &Device<Loader>, fw: &Firmware) -> Result<()> {
+/// Flash a firmware image to a device.
+pub fn upgrade_firmware(
+    dev: &Device<Loader>,
+    fw: &Firmware,
+    opts: &FlashOptions,
+    reporter: &Reporter,
+) -> Result<()> {
     // Wait for device to be ready (may take a moment after maskrom→loader transition)
     let mut ready = false;
     for attempt in 1..=10 {
@@ -120,9 +266,11 @@ pub fn upgrade_firmware(dev: &Device<Loader>, fw: &Firmware) -> Result<()> {
             }
             _ => {
                 if attempt < 10 {
-                    eprint!("\rWaiting for device to be ready (attempt {attempt}/10)...");
-                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    reporter.report(Report::Progress(&Msg(&format!(
+                        "Waiting for device to be ready (attempt {attempt}/10)..."
+                    ))));
                 }
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
         }
     }
@@ -136,17 +284,31 @@ pub fn upgrade_firmware(dev: &Device<Loader>, fw: &Firmware) -> Result<()> {
     let cap = dev.read_capability()?;
     let cap_u16 = u16::from_le_bytes([cap[0], cap[1]]);
 
-    println!(
-        "Flash size: {} sectors ({} MB)",
-        flash_info.sector_total,
-        flash_info.sector_total / 2048
-    );
-    println!("Capabilities: 0x{cap_u16:04x}");
+    reporter.report(Report::Status(&FlashGeometry {
+        sector_total: flash_info.sector_total,
+        cap: cap_u16,
+    }));
+
+    if opts.dry_run {
+        reporter.status("Dry run — the following partitions would be written:");
+        for entry in &fw.entries {
+            if should_write(entry) {
+                let sectors = entry.data_size.div_ceil(512);
+                reporter.report(Report::Status(&PlanEntry {
+                    name: &entry.name,
+                    flash_offset: entry.flash_offset,
+                    sectors,
+                    data_size: entry.data_size,
+                }));
+            }
+        }
+        return Ok(());
+    }
 
     // Write "parameter" (or "env") partition first
     for entry in &fw.entries {
         if (entry.name == "parameter" || entry.name == "env") && should_write(entry) {
-            write_partition(dev, fw, entry, &flash_info)?;
+            write_partition(dev, fw, entry, &flash_info, opts, reporter)?;
             break;
         }
     }
@@ -159,11 +321,11 @@ pub fn upgrade_firmware(dev: &Device<Loader>, fw: &Firmware) -> Result<()> {
         if !should_write(entry) {
             continue;
         }
-        write_partition(dev, fw, entry, &flash_info)?;
+        write_partition(dev, fw, entry, &flash_info, opts, reporter)?;
     }
 
     dev.reset_device(0x00)?;
-    println!("Firmware upgrade complete, device resetting");
+    reporter.report(Report::Complete(&FlashComplete));
     Ok(())
 }
 

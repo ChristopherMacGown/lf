@@ -12,12 +12,14 @@ adb-vendor = []
 [dependencies]
 libc = "0.2"
 rand = "0.10.0"
-clap = "4"
+clap = { version = "4", features = ["env"] }
+clap_complete = "4"
 rusb = "0.9"
 jiff = "0.2"
 facet = "0.43"
 facet-toml = "0.43"
 tempfile = "3"
+facet-json = "0.43"
 
 [dev-dependencies]
 

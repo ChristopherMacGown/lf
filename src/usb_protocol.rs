@@ -1,6 +1,9 @@
 // Rockchip USB protocol implementation (CBW/CSW, bulk transfers, commands)
 
+use std::borrow::Cow;
+
 use crate::error::{Error, Result};
+use crate::reporter::{Report, Reportable, Reporter};
 use rusb::{Context, DeviceHandle, UsbContext};
 use std::time::Duration;
 
@@ -53,6 +56,17 @@ impl DeviceMode for Maskrom {
 pub struct Loader;
 impl DeviceMode for Loader {
     const NAME: &'static str = "loader";
+}
+
+struct BootChunk {
+    n: usize,
+    total: usize,
+}
+
+impl Reportable for BootChunk {
+    fn text(&self) -> Cow<'_, str> {
+        format!("  Uploading chunk {}/{}", self.n, self.total).into()
+    }
 }
 
 pub struct Device<Mode> {
@@ -154,7 +168,7 @@ fn parse_csw(buf: &[u8; 13], expected_tag: u32) -> Result<u8> {
 impl Device<Maskrom> {
     /// Send a data section via USB control transfers (maskrom vendor request).
     /// Handles alignment edge case, CRC-16 append, and 4096-byte chunking.
-    fn send_vendor_request(&self, code: u16, data: &[u8]) -> Result<()> {
+    fn send_vendor_request(&self, code: u16, data: &[u8], reporter: &Reporter) -> Result<()> {
         use crate::crc16;
 
         let ctrl_timeout = Duration::from_secs(30);
@@ -186,7 +200,10 @@ impl Device<Maskrom> {
         while total < len {
             let chunk = std::cmp::min(4096, len - total);
             chunk_num += 1;
-            eprint!("\r  Uploading chunk {chunk_num}/{total_chunks}...");
+            reporter.report(Report::Progress(&BootChunk {
+                n: chunk_num,
+                total: total_chunks,
+            }));
             let n = self
                 .handle
                 .write_control(
@@ -226,7 +243,7 @@ impl Device<Maskrom> {
     ///
     /// Consumes self because the device disconnects and re-enumerates as a
     /// loader device after the upload completes.
-    pub fn upload_boot(self, boot_data: &[u8]) -> Result<()> {
+    pub fn upload_boot(self, boot_data: &[u8], reporter: &Reporter) -> Result<()> {
         if boot_data.len() < 102 {
             return Err(Error::Protocol(
                 "Boot data too small for LDR header".to_string(),
@@ -248,16 +265,32 @@ impl Device<Maskrom> {
         let entry_472_offset = u32::from_le_bytes(boot_data[32..36].try_into()?) as usize;
         let entry_472_size = boot_data[36] as usize;
 
-        eprintln!("  LDR header: 471 entries={entry_471_count}, 472 entries={entry_472_count}");
+        reporter.verbose(&format!(
+            "  LDR header: 471 entries={entry_471_count}, 472 entries={entry_472_count}"
+        ));
 
         // Upload 471 entries
         for i in 0..entry_471_count {
-            self.upload_boot_entry(boot_data, 0x0471, entry_471_offset, entry_471_size, i)?;
+            self.upload_boot_entry(
+                boot_data,
+                0x0471,
+                entry_471_offset,
+                entry_471_size,
+                i,
+                reporter,
+            )?;
         }
 
         // Upload 472 entries
         for i in 0..entry_472_count {
-            self.upload_boot_entry(boot_data, 0x0472, entry_472_offset, entry_472_size, i)?;
+            self.upload_boot_entry(
+                boot_data,
+                0x0472,
+                entry_472_offset,
+                entry_472_size,
+                i,
+                reporter,
+            )?;
         }
 
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -271,6 +304,7 @@ impl Device<Maskrom> {
         table_offset: usize,
         entry_size: usize,
         index: usize,
+        reporter: &Reporter,
     ) -> Result<()> {
         let entry_off = table_offset + index * entry_size;
         if entry_off + 57 > boot_data.len() {
@@ -300,11 +334,11 @@ impl Device<Maskrom> {
         // not during USB upload.
         let entry_data = &boot_data[data_offset..data_offset + data_size];
 
-        eprintln!(
+        reporter.verbose(&format!(
             "  Uploading 0x{code:04x} entry {index}: offset=0x{data_offset:x}, size={data_size}"
-        );
-        self.send_vendor_request(code, entry_data)?;
-        eprintln!();
+        ));
+        self.send_vendor_request(code, entry_data, reporter)?;
+        reporter.report(Report::ProgressDone);
 
         if data_delay > 0 {
             std::thread::sleep(std::time::Duration::from_millis(u64::from(data_delay)));
@@ -904,24 +938,36 @@ pub fn open_device(path_filter: Option<&str>, serial_filter: Option<&str>) -> Re
 
 /// Poll USB bus until a loader-mode device appears, with timeout.
 /// Used after maskrom boot upload when the device re-enumerates.
-pub fn wait_for_loader(path_filter: Option<&str>, timeout_secs: u64) -> Result<Device<Loader>> {
+pub fn wait_for_loader(
+    path_filter: Option<&str>,
+    timeout_secs: u64,
+    reporter: &Reporter,
+) -> Result<Device<Loader>> {
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut attempt = 0u32;
     loop {
         attempt += 1;
         match open_device(path_filter, None) {
-            Ok(OpenedDevice::Loader(dev)) => return Ok(dev),
+            Ok(OpenedDevice::Loader(dev)) => {
+                reporter.report(Report::ProgressDone);
+                return Ok(dev);
+            }
             Ok(OpenedDevice::Maskrom(_)) | Err(_) if std::time::Instant::now() < deadline => {
-                eprint!("\rWaiting for device to appear (attempt {attempt})...");
-                let _ = std::io::Write::flush(&mut std::io::stderr());
+                reporter.report(Report::Progress(&crate::reporter::Msg(&format!(
+                    "Waiting for device to appear (attempt {attempt})..."
+                ))));
                 std::thread::sleep(Duration::from_millis(500));
             }
             Ok(OpenedDevice::Maskrom(_)) => {
+                reporter.report(Report::ProgressDone);
                 return Err(Error::Device(
                     "Device still in maskrom mode after boot upload".to_string(),
                 ));
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                reporter.report(Report::ProgressDone);
+                return Err(e);
+            }
         }
     }
 }

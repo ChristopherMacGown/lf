@@ -10,124 +10,158 @@ mod firmware;
 mod flash;
 mod loader;
 mod project;
+mod reporter;
 mod rootfs;
 mod usb_protocol;
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
+use facet::Facet;
 
-/// For each serial, return the shortest prefix that uniquely identifies it
-/// among all the serials in the list. Returns the same length as the input;
-/// entries without a serial get prefix length 0.
-fn unique_prefix_lengths(serials: &[Option<&str>]) -> Vec<usize> {
-    serials
-        .iter()
-        .map(|s| {
-            let Some(s) = s else { return 0 };
-            let others: Vec<&str> = serials
-                .iter()
-                .filter_map(|o| *o)
-                .filter(|o| *o != *s)
-                .collect();
-            if others.is_empty() {
-                return 1.min(s.len());
-            }
-            // Find shortest prefix of s that doesn't match any other serial's prefix
-            for len in 1..=s.len() {
-                let prefix = &s[..len];
-                if !others.iter().any(|o| o.starts_with(prefix)) {
-                    return len;
-                }
-            }
-            s.len()
-        })
-        .collect()
+use reporter::{OutputMode, Report, Reporter};
+
+/// Print an error message and exit with the given code.
+fn die(msg: &dyn std::fmt::Display, code: i32) -> ! {
+    eprintln!("{msg}");
+    std::process::exit(code)
 }
 
-/// Format a serial with the unique prefix highlighted in bold cyan
-/// and the remaining suffix dimmed.
-fn format_serial(serial: &str, prefix_len: usize) -> String {
-    let prefix_len = prefix_len.min(serial.len());
-    format!(
-        "\x1b[1;36m{}\x1b[0;2m{}\x1b[0m",
-        &serial[..prefix_len],
-        &serial[prefix_len..]
-    )
+/// Print an error with a recovery hint (if any) and exit with a differentiated code.
+fn die_err(e: &error::Error) -> ! {
+    eprintln!("{e}");
+    if let Some(hint) = reporter::error_hint(e) {
+        eprintln!("hint: {hint}");
+    }
+    std::process::exit(e.exit_code())
 }
 
-fn cmd_device_list() {
+/// Print "Unknown device" with available profiles and exit.
+fn die_unknown_device(name: &str) -> ! {
+    eprintln!("Unknown device: {name}");
+    eprintln!("Available devices:");
+    for d in devices::list_devices() {
+        eprintln!("  {d}");
+    }
+    std::process::exit(2)
+}
+
+/// JSON-serializable device info for `--json` output.
+#[derive(Facet)]
+struct DeviceJson {
+    path: String,
+    pid: String,
+    chip: String,
+    mode: String,
+    serial: Option<String>,
+    manufacturer: Option<String>,
+}
+
+fn cmd_device_list(reporter: &Reporter) {
     let devices = match usb_protocol::list_devices() {
         Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
+        Err(e) => die_err(&e),
     };
 
+    if reporter.is_json() {
+        let entries: Vec<DeviceJson> = devices
+            .iter()
+            .map(|d| DeviceJson {
+                path: d.path.clone(),
+                pid: format!("0x{:04x}", d.pid),
+                chip: d.chip_name.clone(),
+                mode: d.mode.clone(),
+                serial: d.serial.clone(),
+                manufacturer: d.manufacturer.clone(),
+            })
+            .collect();
+        match facet_json::to_string(&entries) {
+            Ok(s) => println!("{s}"),
+            Err(e) => die(&format!("JSON serialization failed: {e}"), 1),
+        }
+        return;
+    }
+
     if devices.is_empty() {
-        println!("No Rockchip devices found.");
+        reporter.status("No Rockchip devices found.");
         return;
     }
 
     let serials: Vec<Option<&str>> = devices.iter().map(|d| d.serial.as_deref()).collect();
-    let prefix_lens = unique_prefix_lengths(&serials);
+    let prefix_lens = reporter::unique_prefix_lengths(&serials);
+    let color = reporter.use_color();
 
     for (dev, prefix_len) in devices.iter().zip(prefix_lens.iter()) {
-        print!(
+        use std::fmt::Write;
+        let mut line = format!(
             "Found device: {} (pid=0x{:04x}), mode={}, path={}",
             dev.chip_name, dev.pid, dev.mode, dev.path
         );
         if let Some(ref mfr) = dev.manufacturer {
-            print!(", manufacturer={mfr}");
+            let _ = write!(line, ", manufacturer={mfr}");
         }
         if let Some(ref ser) = dev.serial {
-            print!(", serial={}", format_serial(ser, *prefix_len));
+            let _ = write!(
+                line,
+                ", serial={}",
+                reporter::format_serial(ser, *prefix_len, color)
+            );
         }
-        println!();
+        reporter.status(&line);
     }
 }
 
-fn print_firmware_info(fw: &firmware::Firmware) {
+fn report_device<M: usb_protocol::DeviceMode>(dev: &usb_protocol::Device<M>, reporter: &Reporter) {
+    reporter.status(&format!(
+        "Found device: {} (pid=0x{:04x}), mode={}",
+        dev.chip_name,
+        dev.pid,
+        M::NAME
+    ));
+    reporter.verbose(&format!(
+        "Endpoint IN: 0x{:02x}, OUT: 0x{:02x}",
+        dev.epin, dev.epout
+    ));
+}
+
+fn print_firmware_info(fw: &firmware::Firmware, reporter: &Reporter) {
     if let Some(ref hdr) = fw.rkfw_header {
-        println!("Format: RKFW, chip=0x{:02x}", hdr.chip_type);
-        println!(
+        reporter.status(&format!("Format: RKFW, chip=0x{:02x}", hdr.chip_type));
+        reporter.status(&format!(
             "Boot section: offset=0x{:08x}, size={} bytes",
             hdr.boot_offset, hdr.boot_size
-        );
-        println!(
+        ));
+        reporter.status(&format!(
             "Embedded RKAF: offset=0x{:08x}, size={} bytes",
             hdr.fw_offset, hdr.fw_size
-        );
+        ));
     } else {
-        println!("Format: RKAF");
+        reporter.status("Format: RKAF");
     }
-    println!("  Model: {}", fw.model);
-    println!("  Manufacturer: {}", fw.manufacturer);
-    println!("  Entries: {}", fw.entries.len());
+    reporter.status(&format!("  Model: {}", fw.model));
+    reporter.status(&format!("  Manufacturer: {}", fw.manufacturer));
+    reporter.status(&format!("  Entries: {}", fw.entries.len()));
     for (i, e) in fw.entries.iter().enumerate() {
-        println!(
+        reporter.status(&format!(
             "    [{i}] name={:16} flash_offset=0x{:08x}  data_size={}",
             format!("{:?}", e.name),
             e.flash_offset,
             e.data_size
-        );
+        ));
     }
 }
 
 fn load_firmware(path: &str) -> firmware::Firmware {
     match firmware::parse_firmware(Path::new(path)) {
         Ok(fw) => fw,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
+        Err(e) => die_err(&e),
     }
 }
 
-fn cmd_firmware_info(file: &str) {
+fn cmd_firmware_info(file: &str, reporter: &Reporter) {
     let fw = load_firmware(file);
-    print_firmware_info(&fw);
+    print_firmware_info(&fw, reporter);
 }
 
 fn cmd_build_pack(
@@ -144,16 +178,8 @@ fn cmd_build_pack(
     let output_path = Path::new(output);
 
     // Load device profile if provided
-    let device_profile = device_name.and_then(|name| {
-        devices::get_device(name).or_else(|| {
-            eprintln!("Unknown device: {name}");
-            eprintln!("Available devices:");
-            for d in devices::list_devices() {
-                eprintln!("  {d}");
-            }
-            std::process::exit(1);
-        })
-    });
+    let device_profile =
+        device_name.and_then(|name| devices::get_device(name).or_else(|| die_unknown_device(name)));
 
     // Determine model, chip type, and partition offsets
     let model = model_opt
@@ -193,15 +219,11 @@ fn cmd_build_pack(
         partition_offsets.as_ref(),
     ) {
         Ok(data) => data,
-        Err(e) => {
-            eprintln!("Build failed: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => die_err(&e),
     };
 
     if let Err(e) = build::write_file(output_path, &fw_data) {
-        eprintln!("Failed to write output: {e}");
-        std::process::exit(1);
+        die_err(&error::Error::from(e));
     }
 
     println!("Firmware written to {} ({} bytes)", output, fw_data.len());
@@ -230,10 +252,7 @@ fn cmd_build_loader(rkboot_ini: &str, rkbin_base: &str, output: &str) {
 
     let config = match loader::parse_rkboot(rkboot_path) {
         Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("Failed to parse RKBOOT file: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => die_err(&e),
     };
 
     println!("  Chip: {}", config.chip_name);
@@ -247,15 +266,11 @@ fn cmd_build_loader(rkboot_ini: &str, rkbin_base: &str, output: &str) {
 
     let download_data = match loader::build_download_bin(&config, rkbin_path) {
         Ok(data) => data,
-        Err(e) => {
-            eprintln!("Failed to build download.bin: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => die_err(&e),
     };
 
     if let Err(e) = build::write_file(output_path, &download_data) {
-        eprintln!("Failed to write output: {e}");
-        std::process::exit(1);
+        die_err(&error::Error::from(e));
     }
 
     println!(
@@ -269,12 +284,7 @@ fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String]) {
     let output_path = Path::new(output);
 
     let Some(device) = devices::get_device(device_name) else {
-        eprintln!("Unknown device: {device_name}");
-        eprintln!("Available devices:");
-        for d in devices::list_devices() {
-            eprintln!("  {d}");
-        }
-        std::process::exit(1);
+        die_unknown_device(device_name);
     };
 
     // Parse extra variables
@@ -282,8 +292,10 @@ fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String]) {
     for var_str in extra_vars_str {
         let parts: Vec<&str> = var_str.splitn(2, '=').collect();
         if parts.len() != 2 {
-            eprintln!("Invalid variable format: {var_str} (expected KEY=VALUE)");
-            std::process::exit(1);
+            die(
+                &format!("Invalid variable format: {var_str} (expected KEY=VALUE)"),
+                2,
+            );
         }
         extra_vars.push((parts[0].to_string(), parts[1].to_string()));
     }
@@ -302,8 +314,7 @@ fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String]) {
     println!("  Size: {} KB", size / 1024);
 
     if let Err(e) = env::build_env_img(&env_txt, output_path, size) {
-        eprintln!("Failed to build env.img: {e}");
-        std::process::exit(1);
+        die_err(&e);
     }
 
     println!("Environment image written to {output}");
@@ -312,8 +323,10 @@ fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String]) {
 fn cmd_build_project(target_name: Option<&str>, clean: bool) {
     // Find project root
     let Some(project_root) = project::find_project_root() else {
-        eprintln!("Could not find lf.toml. Run 'lf init' to create a new project.");
-        std::process::exit(1);
+        die(
+            &"Could not find lf.toml. Run 'lf init' to create a new project.",
+            2,
+        );
     };
 
     println!("Building project in: {}", project_root.display());
@@ -322,10 +335,7 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
     let config_path = project_root.join("lf.toml");
     let config = match project::load_config(&config_path) {
         Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("Failed to load lf.toml: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => die_err(&e),
     };
 
     // Determine which targets to build
@@ -341,11 +351,10 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
 
     if targets_to_build.is_empty() {
         if let Some(name) = target_name {
-            eprintln!("No target found matching: {name}");
+            die(&format!("No target found matching: {name}"), 2);
         } else {
-            eprintln!("No targets defined in lf.toml");
+            die(&"No targets defined in lf.toml", 2);
         }
-        std::process::exit(1);
     }
 
     // Get build configuration
@@ -367,12 +376,10 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
 
     // Create directories
     std::fs::create_dir_all(&build_dir).unwrap_or_else(|e| {
-        eprintln!("Failed to create build directory: {e}");
-        std::process::exit(1);
+        die(&format!("Failed to create build directory: {e}"), 1);
     });
     std::fs::create_dir_all(&output_dir).unwrap_or_else(|e| {
-        eprintln!("Failed to create output directory: {e}");
-        std::process::exit(1);
+        die(&format!("Failed to create output directory: {e}"), 1);
     });
 
     // Build each target
@@ -384,26 +391,25 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
 
         // Get device profile
         let Some(device_profile) = devices::get_device(&target.device) else {
-            eprintln!("Unknown device: {}", target.device);
-            std::process::exit(1);
+            die_unknown_device(&target.device);
         };
 
         // Determine rootfs config
         let rootfs_config = if let Some(ref rootfs_name) = target.rootfs {
             let Some(cfg) = config.rootfs.get(rootfs_name) else {
-                eprintln!("Rootfs config not found: {rootfs_name}");
-                std::process::exit(1);
+                die(&format!("Rootfs config not found: {rootfs_name}"), 2);
             };
             cfg
         } else {
-            eprintln!("No rootfs specified for target: {}", target.device);
-            std::process::exit(1);
+            die(
+                &format!("No rootfs specified for target: {}", target.device),
+                2,
+            );
         };
 
         let target_build_dir = build_dir.join(&target.device);
         if let Err(e) = std::fs::create_dir_all(&target_build_dir) {
-            eprintln!("Failed to create build directory: {e}");
-            std::process::exit(1);
+            die(&format!("Failed to create build directory: {e}"), 1);
         }
 
         // Build rootfs
@@ -423,16 +429,14 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
             &rootfs_tarball,
             &cache_dir,
         ) {
-            eprintln!("Failed to build rootfs with Docker: {e}");
-            std::process::exit(1);
+            die_err(&e);
         }
 
         // Convert tarball to UBI image if needed
         if device_profile.boot_medium == devices::BootMedium::SpiNand {
             println!("Converting to UBI format...");
             if let Err(e) = rootfs::build_rootfs_img(&rootfs_tarball, &rootfs_img, device_profile) {
-                eprintln!("Failed to build UBI rootfs.img: {e}");
-                std::process::exit(1);
+                die_err(&e);
             }
         } else {
             // For SD card, just extract and create ext4 (TODO)
@@ -457,19 +461,13 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool) {
 fn cmd_init(name: &str, device: &str) {
     // Validate device exists
     if devices::get_device(device).is_none() {
-        eprintln!("Unknown device: {device}");
-        eprintln!("Available devices:");
-        for d in devices::list_devices() {
-            eprintln!("  {d}");
-        }
-        std::process::exit(1);
+        die_unknown_device(device);
     }
 
     let project_dir = Path::new(name);
 
     if project_dir.exists() {
-        eprintln!("Directory already exists: {name}");
-        std::process::exit(1);
+        die(&format!("Directory already exists: {name}"), 2);
     }
 
     println!("Initializing firmware project: {name}");
@@ -477,16 +475,14 @@ fn cmd_init(name: &str, device: &str) {
 
     // Create project structure
     if let Err(e) = project::init_project_structure(project_dir) {
-        eprintln!("Failed to create project structure: {e}");
-        std::process::exit(1);
+        die(&format!("Failed to create project structure: {e}"), 1);
     }
 
     // Generate lf.toml
     let config_content = project::generate_default_config(name, device);
     let config_path = project_dir.join("lf.toml");
     if let Err(e) = std::fs::write(&config_path, config_content) {
-        eprintln!("Failed to write lf.toml: {e}");
-        std::process::exit(1);
+        die(&format!("Failed to write lf.toml: {e}"), 1);
     }
 
     println!("\n✓ Project initialized successfully!");
@@ -502,26 +498,21 @@ fn cmd_build_rootfs(source: &str, device_name: &str, output: &str) {
     let output_path = Path::new(output);
 
     let Some(device) = devices::get_device(device_name) else {
-        eprintln!("Unknown device: {device_name}");
-        eprintln!("Available devices:");
-        for d in devices::list_devices() {
-            eprintln!("  {d}");
-        }
-        std::process::exit(1);
+        die_unknown_device(device_name);
     };
 
     if device.boot_medium != devices::BootMedium::SpiNand {
-        eprintln!("Rootfs UBI images are only for SPI-NAND devices.");
-        eprintln!("For SD Card devices, create ext4 images with mkfs.ext4 instead.");
-        std::process::exit(1);
+        die(
+            &"Rootfs UBI images are only for SPI-NAND devices.\nFor SD Card devices, create ext4 images with mkfs.ext4 instead.",
+            2,
+        );
     }
 
     println!("Building rootfs.img for {} ({:?})", device.name, device.soc);
     println!("  Source: {source}");
 
     if let Err(e) = rootfs::build_rootfs_img(source_path, output_path, device) {
-        eprintln!("Failed to build rootfs.img: {e}");
-        std::process::exit(1);
+        die_err(&e);
     }
 
     println!("Rootfs image written to {output}");
@@ -534,132 +525,362 @@ fn open_loader_or_die(
     match usb_protocol::open_device(path, serial) {
         Ok(usb_protocol::OpenedDevice::Loader(d)) => d,
         Ok(usb_protocol::OpenedDevice::Maskrom(_)) => {
-            eprintln!("Device is in maskrom mode (need loader or running mode)");
-            std::process::exit(1);
+            die_err(&error::Error::Device(
+                "Device is in maskrom mode (need loader or running mode)".to_string(),
+            ));
         }
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
+        Err(e) => die_err(&e),
     }
-}
-
-fn print_device<M: usb_protocol::DeviceMode>(dev: &usb_protocol::Device<M>) {
-    println!(
-        "Found device: {} (pid=0x{:04x}), mode={}",
-        dev.chip_name,
-        dev.pid,
-        M::NAME
-    );
-    println!("Endpoint IN: 0x{:02x}, OUT: 0x{:02x}", dev.epin, dev.epout);
 }
 
 fn cmd_device_shell(path: Option<&str>, serial: Option<&str>) {
     let conn = match adb::AdbConn::open(path, serial) {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
+        Err(e) => die_err(&e),
     };
 
     // Connect to establish ADB session
     let conn = match conn.connect() {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("Failed to connect: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => die_err(&e),
     };
 
     if let Err(e) = conn.run_shell() {
-        eprintln!("{e}");
-        std::process::exit(1);
+        die_err(&e);
     }
 }
 
-fn cmd_flash(file: &str, path: Option<&str>) {
-    let fw = load_firmware(file);
-    print_firmware_info(&fw);
+fn cmd_write(
+    sector: u32,
+    file: &str,
+    path: Option<&str>,
+    serial: Option<&str>,
+    reporter: &Reporter,
+) {
+    let dev = open_loader_or_die(path, serial);
+    report_device(&dev, reporter);
 
-    let opened = match usb_protocol::open_device(path, None) {
+    let data = match std::fs::read(file) {
         Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
+        Err(e) => die(&format!("Failed to read {file}: {e}"), 1),
     };
 
-    let dev = match opened {
-        usb_protocol::OpenedDevice::Maskrom(maskrom_dev) => {
-            print_device(&maskrom_dev);
+    // Pad to 512-byte sector alignment
+    #[allow(clippy::cast_possible_truncation)]
+    let sector_count = data.len().div_ceil(512) as u32;
+    let mut buf = vec![0u8; sector_count as usize * 512];
+    buf[..data.len()].copy_from_slice(&data);
 
-            let Some(boot_data) = fw.boot_data() else {
-                eprintln!("Device in maskrom mode but firmware has no boot section");
-                std::process::exit(1);
-            };
-            println!("Device in maskrom mode, uploading boot loader...");
-            if let Err(e) = maskrom_dev.upload_boot(boot_data) {
-                eprintln!("Maskrom upload failed: {e}");
-                std::process::exit(1);
+    reporter.status(&format!(
+        "Writing {} ({} bytes, {} sectors) at sector {sector}...",
+        file,
+        data.len(),
+        sector_count
+    ));
+    let name = file.to_string();
+    dev.write_lba(sector, &buf, |written, total| {
+        reporter.report(Report::Progress(&reporter::Msg(&format!(
+            "Writing {} [{}] {}% ({}/{} sectors)",
+            name,
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                let pct = if total == 0 {
+                    100
+                } else {
+                    (u64::from(written) * 100 / u64::from(total)) as u32
+                };
+                let bar_width = 20;
+                let filled = (pct as usize * bar_width / 100).min(bar_width);
+                let empty = bar_width - filled;
+                format!("{}{}", "=".repeat(filled), " ".repeat(empty))
+            },
+            if total == 0 {
+                100
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    (u64::from(written) * 100 / u64::from(total)) as u32
+                }
+            },
+            written,
+            total
+        ))));
+    })
+    .unwrap_or_else(|e| die_err(&e));
+    reporter.report(Report::ProgressDone);
+    reporter.complete(&format!("Write complete ({sector_count} sectors written)"));
+}
+
+fn cmd_device_info(path: Option<&str>, serial: Option<&str>, reporter: &Reporter) {
+    let dev = open_loader_or_die(path, serial);
+    report_device(&dev, reporter);
+
+    let flash_info = match dev.read_flash_info() {
+        Ok(fi) => fi,
+        Err(e) => die_err(&e),
+    };
+    let cap = match dev.read_capability() {
+        Ok(c) => c,
+        Err(e) => die_err(&e),
+    };
+    let cap_u16 = u16::from_le_bytes([cap[0], cap[1]]);
+
+    reporter.status("Flash info:");
+    reporter.status(&format!(
+        "  Sectors: {} ({} MB)",
+        flash_info.sector_total,
+        flash_info.sector_total / 2048
+    ));
+    reporter.status(&format!("  Block size: {} sectors", flash_info.block_size));
+    reporter.status(&format!("  Page size: {} sectors", flash_info.page_size));
+    reporter.status(&format!("  ECC bits: {}", flash_info.ecc_bits));
+    reporter.status(&format!(
+        "  Manufacturer: 0x{:02x}",
+        flash_info.manufacturer
+    ));
+    reporter.status(&format!("  Capabilities: 0x{cap_u16:04x}"));
+}
+
+fn cmd_wait_for_device(path: Option<&str>, timeout: u64, reporter: &Reporter) {
+    let dev = match usb_protocol::wait_for_loader(path, timeout, reporter) {
+        Ok(d) => d,
+        Err(e) => die_err(&e),
+    };
+    report_device(&dev, reporter);
+}
+
+fn cmd_completions(shell: &str) {
+    let shell = match shell {
+        "bash" => clap_complete::Shell::Bash,
+        "zsh" => clap_complete::Shell::Zsh,
+        "fish" => clap_complete::Shell::Fish,
+        "elvish" => clap_complete::Shell::Elvish,
+        _ => die(&format!("Unknown shell: {shell}"), 2),
+    };
+    let mut cmd = build_cli();
+    clap_complete::generate(shell, &mut cmd, "lf", &mut std::io::stdout());
+}
+
+fn cmd_boot(file: &str, path: Option<&str>, serial: Option<&str>, reporter: &Reporter) {
+    let data = match std::fs::read(file) {
+        Ok(d) => d,
+        Err(e) => die(&format!("Failed to read {file}: {e}"), 1),
+    };
+
+    match usb_protocol::open_device(path, serial) {
+        Ok(usb_protocol::OpenedDevice::Maskrom(dev)) => {
+            report_device(&dev, reporter);
+            reporter.status(&format!("Uploading boot loader ({} bytes)...", data.len()));
+            if let Err(e) = dev.upload_boot(&data, reporter) {
+                die_err(&e);
             }
-            println!("Boot upload complete, waiting for device...");
+            reporter.status("Boot upload complete, waiting for device...");
 
-            match usb_protocol::wait_for_loader(path, 10) {
+            let d = match usb_protocol::wait_for_loader(path, 10, reporter) {
+                Ok(d) => d,
+                Err(e) => die_err(&e),
+            };
+            report_device(&d, reporter);
+        }
+        Ok(usb_protocol::OpenedDevice::Loader(_)) => {
+            die(&"Device is already in loader mode", 3);
+        }
+        Err(e) => die_err(&e),
+    }
+}
+
+fn cmd_flash(
+    file: &str,
+    path: Option<&str>,
+    serial: Option<&str>,
+    dry_run: bool,
+    skip_unchanged: bool,
+    reporter: &Reporter,
+) {
+    let fw = load_firmware(file);
+    print_firmware_info(&fw, reporter);
+
+    // Phase 1: Try to open a maskrom/loader device directly
+    #[allow(clippy::option_if_let_else)] // match is clearer than map_or_else with process::exit
+    let dev = match usb_protocol::open_device(path, serial) {
+        Ok(opened) => match opened {
+            usb_protocol::OpenedDevice::Maskrom(maskrom_dev) => {
+                report_device(&maskrom_dev, reporter);
+
+                let Some(boot_data) = fw.boot_data() else {
+                    die(
+                        &"Device in maskrom mode but firmware has no boot section",
+                        4,
+                    );
+                };
+                reporter.status("Device in maskrom mode, uploading boot loader...");
+                if let Err(e) = maskrom_dev.upload_boot(boot_data, reporter) {
+                    die_err(&e);
+                }
+                reporter.status("Boot upload complete, waiting for device...");
+
+                match usb_protocol::wait_for_loader(path, 10, reporter) {
+                    Ok(d) => {
+                        report_device(&d, reporter);
+                        d
+                    }
+                    Err(e) => die_err(&e),
+                }
+            }
+            usb_protocol::OpenedDevice::Loader(dev) => {
+                report_device(&dev, reporter);
+                dev
+            }
+        },
+        Err(_) => {
+            // Phase 2: No rockusb device — look for a running device
+            let devices = match usb_protocol::list_devices() {
+                Ok(d) => d,
+                Err(e) => die_err(&e),
+            };
+
+            let running: Vec<_> = devices
+                .iter()
+                .filter(|d| d.mode == "running")
+                .filter(|d| match (serial, path) {
+                    (Some(s), _) => d.serial.as_deref().is_some_and(|ds| ds.starts_with(s)),
+                    (None, Some(p)) => d.path == p,
+                    (None, None) => true,
+                })
+                .collect();
+
+            let target = match running.len() {
+                0 => {
+                    die_err(&error::Error::Device(
+                        "No Rockchip device found (maskrom, loader, or running)".to_string(),
+                    ));
+                }
+                1 => &running[0],
+                n => {
+                    die(
+                        &format!(
+                            "Found {n} running devices; use --device or --serial to select one"
+                        ),
+                        3,
+                    );
+                }
+            };
+
+            // Remember the USB path (stable across reboots — it's physical)
+            let usb_path = target.path.clone();
+            reporter.status(&format!(
+                "Found running device at path={usb_path}, rebooting to loader..."
+            ));
+
+            // Phase 3: ADB reboot to loader
+            let conn = match adb::AdbConn::open(Some(&usb_path), None) {
+                Ok(c) => c,
+                Err(e) => die_err(&e),
+            };
+            let conn = match conn.connect() {
+                Ok(c) => c,
+                Err(e) => die_err(&e),
+            };
+            // Device reboots mid-command — ignore the error
+            let _ = conn.run_command("reboot loader");
+            drop(conn);
+
+            match usb_protocol::wait_for_loader(Some(&usb_path), 10, reporter) {
                 Ok(d) => {
-                    eprintln!();
-                    print_device(&d);
+                    report_device(&d, reporter);
                     d
                 }
-                Err(e) => {
-                    eprintln!();
-                    eprintln!("Failed to re-open device after boot upload: {e}");
-                    std::process::exit(1);
-                }
+                Err(e) => die_err(&e),
             }
-        }
-        usb_protocol::OpenedDevice::Loader(dev) => {
-            print_device(&dev);
-            dev
         }
     };
 
-    if let Err(e) = flash::upgrade_firmware(&dev, &fw) {
-        eprintln!("Flash failed: {e}");
-        std::process::exit(1);
+    let opts = flash::FlashOptions {
+        dry_run,
+        skip_unchanged,
+    };
+    if let Err(e) = flash::upgrade_firmware(&dev, &fw, &opts, reporter) {
+        reporter.report(Report::Error(&e));
+        std::process::exit(e.exit_code());
     }
 }
 
-fn cmd_read(sector: u32, count: u32, outfile: &str, path: Option<&str>, serial: Option<&str>) {
+fn cmd_read(
+    sector: u32,
+    count: u32,
+    outfile: &str,
+    path: Option<&str>,
+    serial: Option<&str>,
+    reporter: &Reporter,
+) {
     let dev = open_loader_or_die(path, serial);
-    print_device(&dev);
+    report_device(&dev, reporter);
 
-    println!("Reading {count} sectors starting at sector {sector}...");
+    reporter.status(&format!(
+        "Reading {count} sectors starting at sector {sector}..."
+    ));
     let data = match dev.read_lba(sector, count) {
         Ok(d) => d,
-        Err(e) => {
-            eprintln!("Read failed: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => die_err(&e),
     };
 
     if let Err(e) = std::fs::write(outfile, &data) {
-        eprintln!("Failed to write {outfile}: {e}");
-        std::process::exit(1);
+        die(&format!("Failed to write {outfile}: {e}"), 1);
     }
-    println!("Wrote {} bytes to {outfile}", data.len());
+    reporter.complete(&format!("Wrote {} bytes to {outfile}", data.len()));
 }
 
-fn cmd_erase(sector: u32, count: u32, path: Option<&str>, serial: Option<&str>) {
-    let dev = open_loader_or_die(path, serial);
-    print_device(&dev);
-
-    println!("Erasing {count} sectors starting at sector {sector}...");
-    if let Err(e) = dev.erase_lba(sector, count) {
-        eprintln!("Erase failed: {e}");
-        std::process::exit(1);
+fn format_byte_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{} MB", bytes / (1024 * 1024))
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{bytes} bytes")
     }
-    println!("Erase complete");
+}
+
+fn cmd_erase(
+    sector: u32,
+    count: u32,
+    force: bool,
+    dry_run: bool,
+    path: Option<&str>,
+    serial: Option<&str>,
+    reporter: &Reporter,
+) {
+    let byte_size = u64::from(count) * 512;
+    let human = format_byte_size(byte_size);
+
+    if dry_run {
+        reporter.status(&format!(
+            "Would erase {count} sectors ({human}) at sector {sector}"
+        ));
+        return;
+    }
+
+    let dev = open_loader_or_die(path, serial);
+    report_device(&dev, reporter);
+
+    if !force {
+        if !std::io::stdin().is_terminal() {
+            die(&"Use --force to confirm erase in non-interactive mode", 1);
+        }
+        eprint!("Erase {count} sectors ({human}) at sector {sector}? [y/N] ");
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() || !line.trim().eq_ignore_ascii_case("y")
+        {
+            die(&"Aborted.", 1);
+        }
+    }
+
+    reporter.status(&format!(
+        "Erasing {count} sectors starting at sector {sector}..."
+    ));
+    if let Err(e) = dev.erase_lba(sector, count) {
+        die_err(&e);
+    }
+    reporter.complete("Erase complete");
 }
 
 const SN_ID: u16 = 1;
@@ -673,30 +894,22 @@ fn cmd_serial_read(path: Option<&str>, serial: Option<&str>) {
                 let sn = String::from_utf8_lossy(&data[..end]);
                 println!("{sn}");
             }
-            Err(e) => {
-                eprintln!("VS read failed: {e}");
-                std::process::exit(1);
-            }
+            Err(e) => die_err(&e),
         },
         Ok(usb_protocol::OpenedDevice::Maskrom(_)) => {
-            eprintln!("Device in maskrom mode, cannot read serial (need loader or running)");
-            std::process::exit(1);
+            die_err(&error::Error::Device(
+                "Device in maskrom mode, cannot read serial (need loader or running)".to_string(),
+            ));
         }
         Err(_) => {
             // No loader device — try ADB (running mode)
             let conn = match adb::AdbConn::open(path, serial) {
                 Ok(c) => c,
-                Err(e) => {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                }
+                Err(e) => die_err(&e),
             };
             let conn = match conn.connect() {
                 Ok(c) => c,
-                Err(e) => {
-                    eprintln!("Failed to connect: {e}");
-                    std::process::exit(1);
-                }
+                Err(e) => die_err(&e),
             };
             adb_vendor_read(&conn, SN_ID);
         }
@@ -707,29 +920,23 @@ fn cmd_serial_write(value: &str, path: Option<&str>, serial: Option<&str>) {
     match usb_protocol::open_device(path, serial) {
         Ok(usb_protocol::OpenedDevice::Loader(dev)) => {
             if let Err(e) = dev.vs_write(SN_ID, 0, value.as_bytes()) {
-                eprintln!("VS write failed: {e}");
-                std::process::exit(1);
+                die_err(&e);
             }
             println!("Serial written: {value}");
         }
         Ok(usb_protocol::OpenedDevice::Maskrom(_)) => {
-            eprintln!("Device in maskrom mode, cannot write serial (need loader or running)");
-            std::process::exit(1);
+            die_err(&error::Error::Device(
+                "Device in maskrom mode, cannot write serial (need loader or running)".to_string(),
+            ));
         }
         Err(_) => {
             let conn = match adb::AdbConn::open(path, serial) {
                 Ok(c) => c,
-                Err(e) => {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                }
+                Err(e) => die_err(&e),
             };
             let conn = match conn.connect() {
                 Ok(c) => c,
-                Err(e) => {
-                    eprintln!("Failed to connect: {e}");
-                    std::process::exit(1);
-                }
+                Err(e) => die_err(&e),
             };
             adb_vendor_write(&conn, SN_ID, value);
         }
@@ -749,16 +956,16 @@ fn adb_ensure_helper(conn: &adb::AdbConn<adb::Connected>) {
     #[cfg(feature = "adb-vendor")]
     {
         if let Err(e) = conn.push_file(LF_VENDOR_BIN, LF_VENDOR_REMOTE) {
-            eprintln!("Failed to push lf-vendor helper: {e}");
-            std::process::exit(1);
+            die_err(&e);
         }
     }
     #[cfg(not(feature = "adb-vendor"))]
     {
         let _ = conn;
-        eprintln!("ADB vendor storage requires the 'adb-vendor' feature.");
-        eprintln!("Build with: cargo build --features adb-vendor");
-        std::process::exit(1);
+        die(
+            &"ADB vendor storage requires the 'adb-vendor' feature.\nBuild with: cargo build --features adb-vendor",
+            2,
+        );
     }
 }
 
@@ -766,16 +973,12 @@ fn adb_vendor_read(conn: &adb::AdbConn<adb::Connected>, id: u16) {
     adb_ensure_helper(conn);
     let output = match conn.run_command(&format!("{LF_VENDOR_REMOTE} read {id}")) {
         Ok(o) => o,
-        Err(e) => {
-            eprintln!("ADB command failed: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => die_err(&e),
     };
     let out = String::from_utf8_lossy(&output).trim().to_string();
     // Helper prints hex on success, error messages on failure
     if out.is_empty() || out.contains("Failed") || out.contains("error") || out.contains("Usage") {
-        eprintln!("{out}");
-        std::process::exit(1);
+        die(&out, 5);
     }
     let hex = &out;
     // Decode hex to bytes, print as UTF-8
@@ -784,8 +987,7 @@ fn adb_vendor_read(conn: &adb::AdbConn<adb::Connected>, id: u16) {
         let sn = String::from_utf8_lossy(&data[..end]);
         println!("{sn}");
     } else {
-        eprintln!("Invalid hex output from helper: {hex}");
-        std::process::exit(1);
+        die(&format!("Invalid hex output from helper: {hex}"), 5);
     }
 }
 
@@ -798,15 +1000,11 @@ fn adb_vendor_write(conn: &adb::AdbConn<adb::Connected>, id: u16, value: &str) {
     });
     let output = match conn.run_command(&format!("{LF_VENDOR_REMOTE} write {id} {hex}")) {
         Ok(o) => o,
-        Err(e) => {
-            eprintln!("ADB command failed: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => die_err(&e),
     };
     let out = String::from_utf8_lossy(&output).trim().to_string();
     if !out.contains("OK") {
-        eprintln!("{out}");
-        std::process::exit(1);
+        die(&out, 5);
     }
     println!("Serial written: {value}");
 }
@@ -821,15 +1019,14 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn cmd_reset(path: Option<&str>, serial: Option<&str>) {
+fn cmd_reset(path: Option<&str>, serial: Option<&str>, reporter: &Reporter) {
     let dev = open_loader_or_die(path, serial);
-    print_device(&dev);
+    report_device(&dev, reporter);
 
     if let Err(e) = dev.reset_device(0x00) {
-        eprintln!("Reset failed: {e}");
-        std::process::exit(1);
+        die_err(&e);
     }
-    println!("Device reset");
+    reporter.complete("Device reset");
 }
 
 #[allow(clippy::too_many_lines)]
@@ -842,9 +1039,34 @@ fn build_cli() -> Command {
         .arg(
             Arg::new("device")
                 .long("device")
+                .env("LF_DEVICE")
                 .help("Target device by USB port path (from `lf device list`)")
                 .global(true)
                 .value_name("PATH"),
+        )
+        .arg(
+            Arg::new("verbose")
+                .short('v')
+                .long("verbose")
+                .action(ArgAction::SetTrue)
+                .global(true)
+                .help("Verbose output"),
+        )
+        .arg(
+            Arg::new("quiet")
+                .short('q')
+                .long("quiet")
+                .action(ArgAction::SetTrue)
+                .global(true)
+                .conflicts_with("verbose")
+                .help("Suppress progress output"),
+        )
+        .arg(
+            Arg::new("no-color")
+                .long("no-color")
+                .action(ArgAction::SetTrue)
+                .global(true)
+                .help("Disable colored output"),
         )
         .subcommand(
             Command::new("init")
@@ -862,13 +1084,33 @@ fn build_cli() -> Command {
                 .about("Device management")
                 .subcommand_required(true)
                 .arg_required_else_help(true)
-                .subcommand(Command::new("list").about("List connected Rockchip devices"))
+                .subcommand(
+                    Command::new("list")
+                        .about("List connected Rockchip devices")
+                        .arg(
+                            Arg::new("json")
+                                .long("json")
+                                .action(ArgAction::SetTrue)
+                                .help("Output as JSON"),
+                        ),
+                )
                 .subcommand(
                     Command::new("shell")
                         .about("Open interactive ADB shell")
                         .arg(
                             Arg::new("serial")
                                 .long("serial")
+                                .env("LF_SERIAL")
+                                .help("Filter by serial prefix"),
+                        ),
+                )
+                .subcommand(
+                    Command::new("info")
+                        .about("Show flash geometry and device capabilities")
+                        .arg(
+                            Arg::new("serial")
+                                .long("serial")
+                                .env("LF_SERIAL")
                                 .help("Filter by serial prefix"),
                         ),
                 )
@@ -880,6 +1122,7 @@ fn build_cli() -> Command {
                         .arg(
                             Arg::new("serial")
                                 .long("serial")
+                                .env("LF_SERIAL")
                                 .help("Filter by serial prefix"),
                         )
                         .subcommand(Command::new("read").about("Read serial from vendor storage"))
@@ -909,8 +1152,8 @@ fn build_cli() -> Command {
             Command::new("build")
                 .about("Build firmware image from components")
                 .arg(
-                    Arg::new("target")
-                        .long("target")
+                    Arg::new("variant")
+                        .long("variant")
                         .help("Specific target to build (from lf.toml)"),
                 )
                 .arg(
@@ -985,7 +1228,7 @@ fn build_cli() -> Command {
                     Command::new("env")
                         .about("Build env.img (U-Boot environment) for device")
                         .arg(
-                            Arg::new("device")
+                            Arg::new("profile")
                                 .required(true)
                                 .help("Device profile name"),
                         )
@@ -1012,7 +1255,7 @@ fn build_cli() -> Command {
                                 .help("Source directory or .tar.gz"),
                         )
                         .arg(
-                            Arg::new("device")
+                            Arg::new("profile")
                                 .required(true)
                                 .help("Device profile name"),
                         )
@@ -1024,11 +1267,35 @@ fn build_cli() -> Command {
                                 .help("Output file path"),
                         ),
                 )
-                .subcommand(Command::new("list-devices").about("List available device profiles")),
+                .subcommand(Command::new("list-profiles").about("List available device profiles")),
         )
         .subcommand(
             Command::new("flash")
                 .about("Flash firmware to device")
+                .arg(
+                    Arg::new("serial")
+                        .long("serial")
+                        .env("LF_SERIAL")
+                        .help("Filter by serial prefix"),
+                )
+                .arg(
+                    Arg::new("dry-run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Show what would be written without flashing"),
+                )
+                .arg(
+                    Arg::new("skip-unchanged")
+                        .long("skip-unchanged")
+                        .action(ArgAction::SetTrue)
+                        .help("Skip partitions whose data already matches"),
+                )
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(ArgAction::SetTrue)
+                        .help("Output JSONL (one event per line)"),
+                )
                 .arg(Arg::new("file").required(true).help("Firmware file path")),
         )
         .subcommand(
@@ -1037,19 +1304,20 @@ fn build_cli() -> Command {
                 .arg(
                     Arg::new("serial")
                         .long("serial")
+                        .env("LF_SERIAL")
                         .help("Filter by serial prefix"),
                 )
                 .arg(
                     Arg::new("sector")
                         .required(true)
                         .value_parser(clap::value_parser!(u32))
-                        .help("Starting sector"),
+                        .help("Starting sector (1 sector = 512 bytes)"),
                 )
                 .arg(
                     Arg::new("count")
                         .required(true)
                         .value_parser(clap::value_parser!(u32))
-                        .help("Number of sectors"),
+                        .help("Number of sectors (1 sector = 512 bytes; 2048 = 1 MB)"),
                 )
                 .arg(Arg::new("outfile").required(true).help("Output file path")),
         )
@@ -1059,32 +1327,117 @@ fn build_cli() -> Command {
                 .arg(
                     Arg::new("serial")
                         .long("serial")
+                        .env("LF_SERIAL")
+                        .help("Filter by serial prefix"),
+                )
+                .arg(
+                    Arg::new("force")
+                        .short('f')
+                        .long("force")
+                        .action(ArgAction::SetTrue)
+                        .help("Skip confirmation prompt"),
+                )
+                .arg(
+                    Arg::new("dry-run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Show what would be erased without erasing"),
+                )
+                .arg(
+                    Arg::new("sector")
+                        .required(true)
+                        .value_parser(clap::value_parser!(u32))
+                        .help("Starting sector (1 sector = 512 bytes)"),
+                )
+                .arg(
+                    Arg::new("count")
+                        .required(true)
+                        .value_parser(clap::value_parser!(u32))
+                        .help("Number of sectors (1 sector = 512 bytes; 2048 = 1 MB)"),
+                ),
+        )
+        .subcommand(
+            Command::new("write")
+                .about("Write raw data to flash at a given sector")
+                .arg(
+                    Arg::new("serial")
+                        .long("serial")
+                        .env("LF_SERIAL")
                         .help("Filter by serial prefix"),
                 )
                 .arg(
                     Arg::new("sector")
                         .required(true)
                         .value_parser(clap::value_parser!(u32))
-                        .help("Starting sector"),
+                        .help("Starting sector (1 sector = 512 bytes)"),
                 )
-                .arg(
-                    Arg::new("count")
-                        .required(true)
-                        .value_parser(clap::value_parser!(u32))
-                        .help("Number of sectors"),
-                ),
+                .arg(Arg::new("file").required(true).help("File to write")),
         )
         .subcommand(
             Command::new("reset").about("Reset device").arg(
                 Arg::new("serial")
                     .long("serial")
+                    .env("LF_SERIAL")
                     .help("Filter by serial prefix"),
             ),
+        )
+        .subcommand(
+            Command::new("wait-for-device")
+                .about("Wait for a device to appear in loader mode")
+                .arg(
+                    Arg::new("timeout")
+                        .long("timeout")
+                        .value_parser(clap::value_parser!(u64))
+                        .default_value("30")
+                        .help("Timeout in seconds"),
+                ),
+        )
+        .subcommand(
+            Command::new("boot")
+                .about("Upload a boot loader to a device in maskrom mode")
+                .arg(
+                    Arg::new("serial")
+                        .long("serial")
+                        .env("LF_SERIAL")
+                        .help("Filter by serial prefix"),
+                )
+                .arg(Arg::new("file").required(true).help("Loader binary file")),
+        )
+        .subcommand(
+            Command::new("completions")
+                .about("Generate shell completions")
+                .arg(
+                    Arg::new("shell")
+                        .required(true)
+                        .value_parser(["bash", "zsh", "fish", "elvish"])
+                        .help("Target shell"),
+                ),
+        )
+        .subcommand(Command::new("list-profiles").about("List available device profiles"))
+        .subcommand(
+            Command::new("list-devices")
+                .about("List connected Rockchip devices")
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(ArgAction::SetTrue)
+                        .help("Output as JSON"),
+                ),
+        )
+        .subcommand(
+            Command::new("ls")
+                .about("List connected Rockchip devices")
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(ArgAction::SetTrue)
+                        .help("Output as JSON"),
+                ),
         )
 }
 
 #[allow(clippy::too_many_lines, clippy::expect_used)] // expect() calls guarded by clap required(true)
-fn dispatch(matches: &ArgMatches) {
+fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
     let device = matches
         .get_one::<String>("device")
         .map(std::string::String::as_str);
@@ -1098,12 +1451,25 @@ fn dispatch(matches: &ArgMatches) {
             cmd_init(name, device_profile);
         }
         Some(("device", sub)) => match sub.subcommand() {
-            Some(("list", _)) => cmd_device_list(),
+            Some(("list", sub)) => {
+                let list_reporter = if sub.get_flag("json") {
+                    Reporter::new(OutputMode::Json)
+                } else {
+                    return cmd_device_list(reporter);
+                };
+                cmd_device_list(&list_reporter);
+            }
             Some(("shell", sub)) => {
                 let serial = sub
                     .get_one::<String>("serial")
                     .map(std::string::String::as_str);
                 cmd_device_shell(device, serial);
+            }
+            Some(("info", sub)) => {
+                let serial = sub
+                    .get_one::<String>("serial")
+                    .map(std::string::String::as_str);
+                cmd_device_info(device, serial, reporter);
             }
             Some(("serial", sub)) => {
                 let serial = sub
@@ -1123,7 +1489,7 @@ fn dispatch(matches: &ArgMatches) {
         Some(("firmware", sub)) => match sub.subcommand() {
             Some(("info", sub)) => {
                 let file = sub.get_one::<String>("file").expect("required by clap");
-                cmd_firmware_info(file);
+                cmd_firmware_info(file, reporter);
             }
             _ => unreachable!(),
         },
@@ -1170,7 +1536,7 @@ fn dispatch(matches: &ArgMatches) {
                     }
                     Some(("env", sub)) => {
                         let device_name =
-                            sub.get_one::<String>("device").expect("required by clap");
+                            sub.get_one::<String>("profile").expect("required by clap");
                         let output = sub.get_one::<String>("output").expect("required by clap");
                         let extra_vars: Vec<String> = sub
                             .get_many::<String>("var")
@@ -1182,25 +1548,43 @@ fn dispatch(matches: &ArgMatches) {
                     Some(("rootfs", sub)) => {
                         let source = sub.get_one::<String>("source").expect("required by clap");
                         let device_name =
-                            sub.get_one::<String>("device").expect("required by clap");
+                            sub.get_one::<String>("profile").expect("required by clap");
                         let output = sub.get_one::<String>("output").expect("required by clap");
                         cmd_build_rootfs(source, device_name, output);
                     }
-                    Some(("list-devices", _)) => cmd_build_list_devices(),
+                    Some(("list-profiles", _)) => cmd_build_list_devices(),
                     _ => unreachable!(),
                 }
             } else {
                 // No subcommand - run full build from lf.toml
                 let target = sub
-                    .get_one::<String>("target")
+                    .get_one::<String>("variant")
                     .map(std::string::String::as_str);
                 let clean = sub.get_flag("clean");
                 cmd_build_project(target, clean);
             }
         }
         Some(("flash", sub)) => {
+            let serial = sub
+                .get_one::<String>("serial")
+                .map(std::string::String::as_str);
             let file = sub.get_one::<String>("file").expect("required by clap");
-            cmd_flash(file, device);
+            let dry_run = sub.get_flag("dry-run");
+            let skip_unchanged = sub.get_flag("skip-unchanged");
+            let json = sub.get_flag("json");
+            let flash_reporter = if json {
+                Reporter::new(OutputMode::Json)
+            } else {
+                return cmd_flash(file, device, serial, dry_run, skip_unchanged, reporter);
+            };
+            cmd_flash(
+                file,
+                device,
+                serial,
+                dry_run,
+                skip_unchanged,
+                &flash_reporter,
+            );
         }
         Some(("read", sub)) => {
             let serial = sub
@@ -1209,30 +1593,79 @@ fn dispatch(matches: &ArgMatches) {
             let sector = *sub.get_one::<u32>("sector").expect("required by clap");
             let count = *sub.get_one::<u32>("count").expect("required by clap");
             let outfile = sub.get_one::<String>("outfile").expect("required by clap");
-            cmd_read(sector, count, outfile, device, serial);
+            cmd_read(sector, count, outfile, device, serial, reporter);
         }
         Some(("erase", sub)) => {
             let serial = sub
                 .get_one::<String>("serial")
                 .map(std::string::String::as_str);
+            let force = sub.get_flag("force");
+            let dry_run = sub.get_flag("dry-run");
             let sector = *sub.get_one::<u32>("sector").expect("required by clap");
             let count = *sub.get_one::<u32>("count").expect("required by clap");
-            cmd_erase(sector, count, device, serial);
+            cmd_erase(sector, count, force, dry_run, device, serial, reporter);
+        }
+        Some(("write", sub)) => {
+            let serial = sub
+                .get_one::<String>("serial")
+                .map(std::string::String::as_str);
+            let sector = *sub.get_one::<u32>("sector").expect("required by clap");
+            let file = sub.get_one::<String>("file").expect("required by clap");
+            cmd_write(sector, file, device, serial, reporter);
         }
         Some(("reset", sub)) => {
             let serial = sub
                 .get_one::<String>("serial")
                 .map(std::string::String::as_str);
-            cmd_reset(device, serial);
+            cmd_reset(device, serial, reporter);
+        }
+        Some(("wait-for-device", sub)) => {
+            let timeout = *sub.get_one::<u64>("timeout").expect("has default");
+            cmd_wait_for_device(device, timeout, reporter);
+        }
+        Some(("boot", sub)) => {
+            let serial = sub
+                .get_one::<String>("serial")
+                .map(std::string::String::as_str);
+            let file = sub.get_one::<String>("file").expect("required by clap");
+            cmd_boot(file, device, serial, reporter);
+        }
+        Some(("completions", sub)) => {
+            let shell = sub.get_one::<String>("shell").expect("required by clap");
+            cmd_completions(shell);
+        }
+        Some(("list-profiles", _)) => cmd_build_list_devices(),
+        Some(("list-devices" | "ls", sub)) => {
+            let list_reporter = if sub.get_flag("json") {
+                Reporter::new(OutputMode::Json)
+            } else {
+                return cmd_device_list(reporter);
+            };
+            cmd_device_list(&list_reporter);
         }
         _ => {
-            eprintln!("No subcommand provided. Use --help for usage information.");
-            std::process::exit(1);
+            die(
+                &"No subcommand provided. Use --help for usage information.",
+                1,
+            );
         }
     }
 }
 
 fn main() {
     let matches = build_cli().get_matches();
-    dispatch(&matches);
+
+    let mode = if matches.get_flag("quiet") {
+        OutputMode::Quiet
+    } else {
+        OutputMode::Text {
+            verbose: matches.get_flag("verbose"),
+            color: !matches.get_flag("no-color")
+                && std::env::var_os("NO_COLOR").is_none()
+                && std::io::stdout().is_terminal(),
+        }
+    };
+    let reporter = Reporter::new(mode);
+
+    dispatch(&matches, &reporter);
 }

@@ -38,6 +38,19 @@ impl fmt::Display for Error {
     }
 }
 
+impl Error {
+    /// Return a differentiated exit code based on error category.
+    pub const fn exit_code(&self) -> i32 {
+        match self {
+            Self::Config(_) | Self::Build(_) => 2,
+            Self::Device(_) => 3,
+            Self::Firmware(_) => 4,
+            Self::Protocol(_) | Self::Usb(_) => 5,
+            Self::Io(_) | Self::InvalidSlice(_) => 1,
+        }
+    }
+}
+
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {

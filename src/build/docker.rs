@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tempfile::TempDir;
 
 /// Generate Dockerfile for Alpine-based rootfs
 fn generate_alpine_dockerfile(
@@ -225,13 +226,12 @@ pub fn build_rootfs_docker(
         &scripts,
     )?;
 
-    // Create temporary build context
-    let temp_dir = std::env::temp_dir().join(format!("lf_docker_build_{}", std::process::id()));
-    fs::create_dir_all(&temp_dir)
+    // Create temporary build context (cleaned up automatically via RAII)
+    let temp_dir = TempDir::new()
         .map_err(|e| Error::Build(format!("Failed to create temp build context: {e}")))?;
 
     // Write Dockerfile
-    let dockerfile_path = temp_dir.join("Dockerfile");
+    let dockerfile_path = temp_dir.path().join("Dockerfile");
     fs::write(&dockerfile_path, dockerfile_content)
         .map_err(|e| Error::Build(format!("Failed to write Dockerfile: {e}")))?;
 
@@ -239,13 +239,13 @@ pub fn build_rootfs_docker(
     if let Some(ref overlay) = overlay_path
         && overlay.exists()
     {
-        let dest_overlay = temp_dir.join("overlay");
+        let dest_overlay = temp_dir.path().join("overlay");
         copy_dir_all(overlay, &dest_overlay)?;
     }
 
     // Copy scripts
     if !scripts.is_empty() {
-        let scripts_dir = temp_dir.join("scripts");
+        let scripts_dir = temp_dir.path().join("scripts");
         fs::create_dir_all(&scripts_dir)
             .map_err(|e| Error::Build(format!("Failed to create scripts directory: {e}")))?;
 
@@ -283,13 +283,12 @@ pub fn build_rootfs_docker(
         .arg("--cache-from").arg(format!("type=local,src={}", cache_dir.display()))
         .arg("--cache-to").arg(format!("type=local,dest={}", cache_dir.display()))
         .arg("-t").arg(&image_tag)
-        .arg(&temp_dir)
+        .arg(temp_dir.path())
         .output()
         .map_err(|e| Error::Build(format!("Failed to execute docker buildx: {e}")))?;
 
     if !build_output.status.success() {
         let stderr = String::from_utf8_lossy(&build_output.stderr);
-        let _ = fs::remove_dir_all(temp_dir);
         return Err(Error::Build(format!("Docker build failed: {stderr}")));
     }
 
@@ -305,7 +304,6 @@ pub fn build_rootfs_docker(
 
     if !create_output.status.success() {
         let stderr = String::from_utf8_lossy(&create_output.stderr);
-        let _ = fs::remove_dir_all(temp_dir);
         return Err(Error::Build(format!("Failed to create container: {stderr}")));
     }
 
@@ -324,12 +322,10 @@ pub fn build_rootfs_docker(
 
     if !copy_output.status.success() {
         let stderr = String::from_utf8_lossy(&copy_output.stderr);
-        let _ = fs::remove_dir_all(temp_dir);
         return Err(Error::Build(format!("Failed to extract rootfs: {stderr}")));
     }
 
-    // Clean up temp directory
-    let _ = fs::remove_dir_all(temp_dir);
+    // Temp directory cleaned up automatically when TempDir is dropped
 
     Ok(())
 }

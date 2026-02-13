@@ -6,6 +6,7 @@ use crate::devices::DeviceProfile;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use tempfile::TempDir;
 
 const NAND_PAGE_SIZE: u32 = 2048;
 const NAND_ERASE_BLOCK_SIZE: u32 = 131_072; // 128 KB
@@ -131,13 +132,11 @@ pub fn build_rootfs_img(
         eprintln!("  3. For SD Card devices, create ext4 images instead (see BUILD_GUIDE.md)");
         eprintln!();
     }
-    let temp_dir = std::env::temp_dir().join(format!("lf_rootfs_{}", std::process::id()));
-    let extract_dir = temp_dir.join("rootfs");
-    let ubifs_path = temp_dir.join("rootfs.ubifs");
-
-    // Create temp directory
-    fs::create_dir_all(&temp_dir)
+    // Create temp directory (cleaned up automatically via RAII)
+    let temp_dir = TempDir::new()
         .map_err(|e| Error::Build(format!("Failed to create temp directory: {e}")))?;
+    let extract_dir = temp_dir.path().join("rootfs");
+    let ubifs_path = temp_dir.path().join("rootfs.ubifs");
 
     // Extract or use source directory
     let source_dir = if source.extension().and_then(|s| s.to_str()) == Some("gz")
@@ -159,8 +158,7 @@ pub fn build_rootfs_img(
     println!("Building UBI container...");
     build_ubi(&ubifs_path, output_path, "rootfs")?;
 
-    // Clean up
-    let _ = fs::remove_dir_all(temp_dir);
+    // Temp directory cleaned up automatically when TempDir is dropped
 
     Ok(())
 }

@@ -1,0 +1,387 @@
+// Docker-based rootfs building with layer caching
+
+use crate::project::RootfsConfig;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Generate Dockerfile for Alpine-based rootfs
+fn generate_alpine_dockerfile(
+    config: &RootfsConfig,
+    overlay_path: Option<&Path>,
+    scripts: &[PathBuf],
+) -> String {
+    let version = config.version.as_deref().unwrap_or("3.21");
+    let arch = config.arch.as_deref().unwrap_or("armv7");
+
+    // Map arch to Alpine arch names
+    let alpine_arch = match arch {
+        "armv7" => "armv7",
+        "armhf" => "armv7",
+        "arm" => "armv7",
+        _ => arch,
+    };
+
+    let mut dockerfile = format!(
+        "FROM alpine:{version}\n\n\
+         # Install base packages\n\
+         RUN apk add --no-cache \\\n"
+    );
+
+    // Add packages
+    for (i, pkg) in config.packages.iter().enumerate() {
+        if i == config.packages.len() - 1 {
+            dockerfile.push_str(&format!("    {pkg}\n"));
+        } else {
+            dockerfile.push_str(&format!("    {pkg} \\\n"));
+        }
+    }
+
+    // Add packages to remove
+    if !config.remove.is_empty() {
+        dockerfile.push_str("\n# Remove unwanted packages\nRUN apk del \\\n");
+        for (i, pkg) in config.remove.iter().enumerate() {
+            if i == config.remove.len() - 1 {
+                dockerfile.push_str(&format!("    {pkg}\n"));
+            } else {
+                dockerfile.push_str(&format!("    {pkg} \\\n"));
+            }
+        }
+    }
+
+    // Copy overlay files if present
+    if overlay_path.is_some() {
+        dockerfile.push_str("\n# Copy overlay files\nCOPY overlay/ /\n");
+    }
+
+    // Copy and run setup scripts
+    for (i, script) in scripts.iter().enumerate() {
+        let script_name = script.file_name().unwrap().to_string_lossy();
+        dockerfile.push_str(&format!(
+            "\n# Run setup script {}\nCOPY scripts/{} /tmp/setup{}.sh\n\
+             RUN chmod +x /tmp/setup{}.sh && /tmp/setup{}.sh && rm /tmp/setup{}.sh\n",
+            script_name, script_name, i, i, i, i
+        ));
+    }
+
+    // Set up init system
+    if let Some(init) = &config.init {
+        if init == "openrc" {
+            dockerfile.push_str(
+                "\n# Configure OpenRC\n\
+                 RUN rc-update add devfs sysinit && \\\n\
+                     rc-update add dmesg sysinit && \\\n\
+                     rc-update add mdev sysinit && \\\n\
+                     rc-update add bootmisc boot && \\\n\
+                     rc-update add hostname boot && \\\n\
+                     rc-update add sysctl boot && \\\n\
+                     rc-update add syslog boot && \\\n\
+                     rc-update add mount-ro shutdown && \\\n\
+                     rc-update add killprocs shutdown && \\\n\
+                     rc-update add savecache shutdown\n"
+            );
+        }
+    }
+
+    // Final cleanup
+    dockerfile.push_str(
+        "\n# Clean up\n\
+         RUN rm -rf /var/cache/apk/* /tmp/* /var/tmp/*\n\n\
+         # Create rootfs tarball\n\
+         RUN cd / && tar czf /rootfs.tar.gz \\\n\
+             --exclude=rootfs.tar.gz \\\n\
+             --exclude=proc \\\n\
+             --exclude=sys \\\n\
+             --exclude=dev \\\n\
+             --exclude=run \\\n\
+             .\n"
+    );
+
+    dockerfile
+}
+
+/// Generate Dockerfile for Ubuntu-based rootfs
+fn generate_ubuntu_dockerfile(
+    config: &RootfsConfig,
+    overlay_path: Option<&Path>,
+    scripts: &[PathBuf],
+) -> String {
+    let version = config.version.as_deref().unwrap_or("22.04");
+    let arch = config.arch.as_deref().unwrap_or("armhf");
+
+    let mut dockerfile = format!(
+        "FROM ubuntu:{version}\n\n\
+         # Set non-interactive frontend\n\
+         ENV DEBIAN_FRONTEND=noninteractive\n\n\
+         # Update and install base packages\n\
+         RUN apt-get update && apt-get install -y \\\n"
+    );
+
+    // Add packages
+    for (i, pkg) in config.packages.iter().enumerate() {
+        if i == config.packages.len() - 1 {
+            dockerfile.push_str(&format!("    {pkg} && \\\n"));
+        } else {
+            dockerfile.push_str(&format!("    {pkg} \\\n"));
+        }
+    }
+    dockerfile.push_str("    apt-get clean && \\\n    rm -rf /var/lib/apt/lists/*\n");
+
+    // Remove unwanted packages
+    if !config.remove.is_empty() {
+        dockerfile.push_str("\n# Remove unwanted packages\nRUN apt-get purge -y \\\n");
+        for (i, pkg) in config.remove.iter().enumerate() {
+            if i == config.remove.len() - 1 {
+                dockerfile.push_str(&format!("    {pkg} && \\\n"));
+            } else {
+                dockerfile.push_str(&format!("    {pkg} \\\n"));
+            }
+        }
+        dockerfile.push_str("    apt-get autoremove -y && \\\n    apt-get clean\n");
+    }
+
+    // Copy overlay files if present
+    if overlay_path.is_some() {
+        dockerfile.push_str("\n# Copy overlay files\nCOPY overlay/ /\n");
+    }
+
+    // Copy and run setup scripts
+    for (i, script) in scripts.iter().enumerate() {
+        let script_name = script.file_name().unwrap().to_string_lossy();
+        dockerfile.push_str(&format!(
+            "\n# Run setup script {}\nCOPY scripts/{} /tmp/setup{}.sh\n\
+             RUN chmod +x /tmp/setup{}.sh && /tmp/setup{}.sh && rm /tmp/setup{}.sh\n",
+            script_name, script_name, i, i, i, i
+        ));
+    }
+
+    // Set up init system
+    if let Some(init) = &config.init {
+        if init == "systemd" {
+            dockerfile.push_str(
+                "\n# Configure systemd\n\
+                 RUN systemctl preset-all && \\\n\
+                     systemctl enable systemd-networkd || true\n"
+            );
+        }
+    }
+
+    // Final cleanup
+    dockerfile.push_str(
+        "\n# Clean up\n\
+         RUN rm -rf /var/cache/apt/* /var/lib/apt/lists/* /tmp/* /var/tmp/*\n\n\
+         # Create rootfs tarball\n\
+         RUN cd / && tar czf /rootfs.tar.gz \\\n\
+             --exclude=rootfs.tar.gz \\\n\
+             --exclude=proc \\\n\
+             --exclude=sys \\\n\
+             --exclude=dev \\\n\
+             --exclude=run \\\n\
+             .\n"
+    );
+
+    dockerfile
+}
+
+/// Generate Dockerfile for any rootfs type
+pub fn generate_dockerfile(
+    config: &RootfsConfig,
+    overlay_path: Option<&Path>,
+    scripts: &[PathBuf],
+) -> Result<String, String> {
+    match config.rootfs_type.as_str() {
+        "alpine" => Ok(generate_alpine_dockerfile(config, overlay_path, scripts)),
+        "ubuntu" => Ok(generate_ubuntu_dockerfile(config, overlay_path, scripts)),
+        _ => Err(format!("Unsupported rootfs type: {}", config.rootfs_type)),
+    }
+}
+
+/// Build rootfs using Docker buildx with layer caching
+pub fn build_rootfs_docker(
+    config: &RootfsConfig,
+    project_root: &Path,
+    output_tarball: &Path,
+    cache_dir: &Path,
+) -> Result<(), String> {
+    // Resolve overlay path
+    let overlay_path = config.overlay.as_ref().map(|p| project_root.join(p));
+    let overlay_exists = overlay_path.as_ref().map_or(false, |p| p.exists());
+
+    // Resolve script paths
+    let scripts: Vec<PathBuf> = config
+        .scripts
+        .iter()
+        .map(|s| project_root.join(s))
+        .collect();
+
+    // Generate Dockerfile
+    let dockerfile_content = generate_dockerfile(
+        config,
+        if overlay_exists { overlay_path.as_deref() } else { None },
+        &scripts,
+    )?;
+
+    // Create temporary build context
+    let temp_dir = std::env::temp_dir().join(format!("lf_docker_build_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("Failed to create temp build context: {e}"))?;
+
+    // Write Dockerfile
+    let dockerfile_path = temp_dir.join("Dockerfile");
+    fs::write(&dockerfile_path, dockerfile_content)
+        .map_err(|e| format!("Failed to write Dockerfile: {e}"))?;
+
+    // Copy overlay if present
+    if overlay_exists {
+        let dest_overlay = temp_dir.join("overlay");
+        copy_dir_all(overlay_path.as_ref().unwrap(), &dest_overlay)?;
+    }
+
+    // Copy scripts
+    if !scripts.is_empty() {
+        let scripts_dir = temp_dir.join("scripts");
+        fs::create_dir_all(&scripts_dir)
+            .map_err(|e| format!("Failed to create scripts directory: {e}"))?;
+
+        for script_path in &scripts {
+            if script_path.exists() {
+                let script_name = script_path.file_name().unwrap();
+                fs::copy(script_path, scripts_dir.join(script_name))
+                    .map_err(|e| format!("Failed to copy script {}: {e}", script_path.display()))?;
+            }
+        }
+    }
+
+    // Create cache directory
+    fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("Failed to create cache directory: {e}"))?;
+
+    // Build image with buildx and cache
+    let image_tag = format!("lf-rootfs-{}:{}", config.rootfs_type, std::process::id());
+
+    println!("Building Docker image with layer caching...");
+    let build_output = Command::new("docker")
+        .arg("buildx")
+        .arg("build")
+        .arg("--platform").arg(format!("linux/{}", config.arch.as_deref().unwrap_or("arm/v7")))
+        .arg("--cache-from").arg(format!("type=local,src={}", cache_dir.display()))
+        .arg("--cache-to").arg(format!("type=local,dest={}", cache_dir.display()))
+        .arg("-t").arg(&image_tag)
+        .arg(&temp_dir)
+        .output()
+        .map_err(|e| format!("Failed to execute docker buildx: {e}"))?;
+
+    if !build_output.status.success() {
+        let stderr = String::from_utf8_lossy(&build_output.stderr);
+        let _ = fs::remove_dir_all(temp_dir);
+        return Err(format!("Docker build failed: {stderr}"));
+    }
+
+    // Extract rootfs tarball from container
+    println!("Extracting rootfs tarball...");
+
+    // Create temporary container
+    let create_output = Command::new("docker")
+        .arg("create")
+        .arg(&image_tag)
+        .output()
+        .map_err(|e| format!("Failed to create container: {e}"))?;
+
+    if !create_output.status.success() {
+        let stderr = String::from_utf8_lossy(&create_output.stderr);
+        let _ = fs::remove_dir_all(temp_dir);
+        return Err(format!("Failed to create container: {stderr}"));
+    }
+
+    let container_id = String::from_utf8_lossy(&create_output.stdout).trim().to_string();
+
+    // Copy tarball from container
+    let copy_output = Command::new("docker")
+        .arg("cp")
+        .arg(format!("{container_id}:/rootfs.tar.gz"))
+        .arg(output_tarball)
+        .output()
+        .map_err(|e| format!("Failed to copy tarball from container: {e}"))?;
+
+    // Clean up container
+    let _ = Command::new("docker").arg("rm").arg(&container_id).output();
+
+    if !copy_output.status.success() {
+        let stderr = String::from_utf8_lossy(&copy_output.stderr);
+        let _ = fs::remove_dir_all(temp_dir);
+        return Err(format!("Failed to extract rootfs: {stderr}"));
+    }
+
+    // Clean up temp directory
+    let _ = fs::remove_dir_all(temp_dir);
+
+    Ok(())
+}
+
+/// Recursively copy directory
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("Failed to create directory {}: {e}", dst.display()))?;
+
+    for entry in fs::read_dir(src)
+        .map_err(|e| format!("Failed to read directory {}: {e}", src.display()))?
+    {
+        let entry = entry.map_err(|e| format!("Failed to read directory entry: {e}"))?;
+        let ty = entry.file_type()
+            .map_err(|e| format!("Failed to get file type: {e}"))?;
+
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dst.join(entry.file_name()))?;
+        } else {
+            fs::copy(entry.path(), dst.join(entry.file_name()))
+                .map_err(|e| format!("Failed to copy file: {e}"))?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpine_dockerfile_generation() {
+        let config = RootfsConfig {
+            rootfs_type: "alpine".to_string(),
+            version: Some("3.21".to_string()),
+            arch: Some("armv7".to_string()),
+            packages: vec!["openrc".to_string(), "busybox".to_string()],
+            init: Some("openrc".to_string()),
+            overlay: None,
+            scripts: vec![],
+            remove: vec![],
+        };
+
+        let dockerfile = generate_alpine_dockerfile(&config, None, &[]);
+        assert!(dockerfile.contains("FROM alpine:3.21"));
+        assert!(dockerfile.contains("apk add --no-cache"));
+        assert!(dockerfile.contains("openrc"));
+        assert!(dockerfile.contains("rc-update add"));
+    }
+
+    #[test]
+    fn ubuntu_dockerfile_generation() {
+        let config = RootfsConfig {
+            rootfs_type: "ubuntu".to_string(),
+            version: Some("22.04".to_string()),
+            arch: Some("armhf".to_string()),
+            packages: vec!["systemd".to_string(), "vim".to_string()],
+            init: Some("systemd".to_string()),
+            overlay: None,
+            scripts: vec![],
+            remove: vec![],
+        };
+
+        let dockerfile = generate_ubuntu_dockerfile(&config, None, &[]);
+        assert!(dockerfile.contains("FROM ubuntu:22.04"));
+        assert!(dockerfile.contains("apt-get update"));
+        assert!(dockerfile.contains("systemd"));
+        assert!(dockerfile.contains("systemctl preset-all"));
+    }
+}

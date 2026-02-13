@@ -13,164 +13,7 @@ mod usb_protocol;
 
 use std::path::Path;
 
-use clap::{Parser, Subcommand};
-
-#[derive(Parser)]
-#[command(name = "lf", about = "Luckfox flash tool")]
-struct Cli {
-    /// Target device by USB port path (from `lf device list`)
-    #[arg(long, global = true)]
-    device: Option<String>,
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Initialize a new firmware project
-    Init {
-        /// Project name
-        name: String,
-        /// Device profile (e.g., pico-pro-max)
-        #[arg(long)]
-        device: String,
-    },
-    /// Device management
-    Device {
-        #[command(subcommand)]
-        action: DeviceAction,
-    },
-    /// Firmware image inspection
-    Firmware {
-        #[command(subcommand)]
-        action: FirmwareAction,
-    },
-    /// Build firmware image from components
-    Build {
-        #[command(subcommand)]
-        action: BuildAction,
-    },
-    /// Flash firmware to device
-    Flash { file: String },
-    /// Read sectors from flash
-    Read {
-        /// Filter by serial prefix (loader mode only)
-        #[arg(long)]
-        serial: Option<String>,
-        sector: u32,
-        count: u32,
-        outfile: String,
-    },
-    /// Erase sectors on flash
-    Erase {
-        /// Filter by serial prefix (loader mode only)
-        #[arg(long)]
-        serial: Option<String>,
-        sector: u32,
-        count: u32,
-    },
-    /// Reset device
-    Reset {
-        /// Filter by serial prefix (loader mode only)
-        #[arg(long)]
-        serial: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum DeviceAction {
-    /// List connected Rockchip devices (highlighted prefix = shortest unique --serial value)
-    List,
-    /// Open interactive ADB shell
-    Shell {
-        /// Filter by serial prefix
-        #[arg(long)]
-        serial: Option<String>,
-    },
-    /// Read or write device serial number (vendor storage)
-    Serial {
-        /// Filter by serial prefix
-        #[arg(long)]
-        serial: Option<String>,
-        #[command(subcommand)]
-        action: SerialAction,
-    },
-}
-
-#[derive(Subcommand)]
-enum SerialAction {
-    /// Read serial from vendor storage
-    Read,
-    /// Write serial to vendor storage
-    Write { value: String },
-}
-
-#[derive(Subcommand)]
-enum FirmwareAction {
-    /// Show firmware image contents
-    Info { file: String },
-}
-
-#[derive(Subcommand)]
-enum BuildAction {
-    /// Build firmware from package-file
-    Pack {
-        /// Path to package-file
-        package_file: String,
-        /// Base directory containing image files
-        #[arg(long, default_value = ".")]
-        base_dir: String,
-        /// Output file path
-        #[arg(short, long, default_value = "update.img")]
-        output: String,
-        /// Device profile name (e.g., pico-pro-max, pico-mini, pico-pi)
-        #[arg(long)]
-        device: Option<String>,
-        /// Model name (defaults to device profile if provided)
-        #[arg(long)]
-        model: Option<String>,
-        /// Manufacturer name
-        #[arg(long, default_value = "Luckfox")]
-        manufacturer: String,
-        /// Chip type (0x36 for RV1106/RV1103, auto-detected from device if provided)
-        #[arg(long)]
-        chip_type: Option<u32>,
-    },
-    /// Build download.bin from RKBOOT .ini
-    Loader {
-        /// Path to RKBOOT .ini file
-        rkboot_ini: String,
-        /// Base directory for rkbin (contains bin/rv11/ subdirectory)
-        #[arg(long, default_value = ".")]
-        rkbin_base: String,
-        /// Output file path
-        #[arg(short, long, default_value = "download.bin")]
-        output: String,
-    },
-    /// Build env.img (U-Boot environment) for device
-    Env {
-        /// Device profile name
-        device: String,
-        /// Output file path
-        #[arg(short, long, default_value = "env.img")]
-        output: String,
-        /// Additional environment variables (KEY=VALUE)
-        #[arg(long = "var")]
-        extra_vars: Vec<String>,
-    },
-    /// Build rootfs.img from directory or tarball
-    Rootfs {
-        /// Source directory or .tar.gz file
-        source: String,
-        /// Device profile name (for partition size)
-        device: String,
-        /// Output file path
-        #[arg(short, long, default_value = "rootfs.img")]
-        output: String,
-    },
-    /// List available device profiles
-    ListDevices,
-}
+use clap::{Arg, ArgAction, ArgMatches, Command};
 
 /// For each serial, return the shortest prefix that uniquely identifies it
 /// among all the serials in the list. Returns the same length as the input;
@@ -806,73 +649,303 @@ fn cmd_reset(path: Option<&str>, serial: Option<&str>) {
     println!("Device reset");
 }
 
-fn main() {
-    let cli = Cli::parse();
-    let device = cli.device.as_deref();
-    match cli.command {
-        Command::Init { name, device } => cmd_init(&name, &device),
-        Command::Device { action } => match action {
-            DeviceAction::List => cmd_device_list(),
-            DeviceAction::Shell { serial } => {
-                cmd_device_shell(device, serial.as_deref())
+fn build_cli() -> Command {
+    Command::new("lf")
+        .about("Luckfox flash tool")
+        .version(env!("CARGO_PKG_VERSION"))
+        .arg(
+            Arg::new("device")
+                .long("device")
+                .help("Target device by USB port path (from `lf device list`)")
+                .global(true)
+                .value_name("PATH")
+        )
+        .subcommand(
+            Command::new("init")
+                .about("Initialize a new firmware project")
+                .arg(Arg::new("name").required(true).help("Project name"))
+                .arg(
+                    Arg::new("device-profile")
+                        .long("device")
+                        .required(true)
+                        .help("Device profile (e.g., pico-pro-max)")
+                )
+        )
+        .subcommand(
+            Command::new("device")
+                .about("Device management")
+                .subcommand(Command::new("list").about("List connected Rockchip devices"))
+                .subcommand(
+                    Command::new("shell")
+                        .about("Open interactive ADB shell")
+                        .arg(Arg::new("serial").long("serial").help("Filter by serial prefix"))
+                )
+                .subcommand(
+                    Command::new("serial")
+                        .about("Read or write device serial number (vendor storage)")
+                        .arg(Arg::new("serial").long("serial").help("Filter by serial prefix"))
+                        .subcommand(Command::new("read").about("Read serial from vendor storage"))
+                        .subcommand(
+                            Command::new("write")
+                                .about("Write serial to vendor storage")
+                                .arg(Arg::new("value").required(true).help("Serial number to write"))
+                        )
+                )
+        )
+        .subcommand(
+            Command::new("firmware")
+                .about("Firmware image inspection")
+                .subcommand(
+                    Command::new("info")
+                        .about("Show firmware image contents")
+                        .arg(Arg::new("file").required(true).help("Firmware file path"))
+                )
+        )
+        .subcommand(
+            Command::new("build")
+                .about("Build firmware image from components")
+                .subcommand(
+                    Command::new("pack")
+                        .about("Build firmware from package-file")
+                        .arg(Arg::new("package-file").required(true).help("Path to package-file"))
+                        .arg(
+                            Arg::new("base-dir")
+                                .long("base-dir")
+                                .default_value(".")
+                                .help("Base directory containing image files")
+                        )
+                        .arg(
+                            Arg::new("output")
+                                .short('o')
+                                .long("output")
+                                .default_value("update.img")
+                                .help("Output file path")
+                        )
+                        .arg(
+                            Arg::new("device-profile")
+                                .long("device")
+                                .help("Device profile name (e.g., pico-pro-max)")
+                        )
+                        .arg(Arg::new("model").long("model").help("Model name"))
+                        .arg(
+                            Arg::new("manufacturer")
+                                .long("manufacturer")
+                                .default_value("Luckfox")
+                                .help("Manufacturer name")
+                        )
+                        .arg(
+                            Arg::new("chip-type")
+                                .long("chip-type")
+                                .value_parser(clap::value_parser!(u32))
+                                .help("Chip type (0x36 for RV1106/RV1103)")
+                        )
+                )
+                .subcommand(
+                    Command::new("loader")
+                        .about("Build download.bin from RKBOOT .ini")
+                        .arg(Arg::new("rkboot-ini").required(true).help("Path to RKBOOT .ini file"))
+                        .arg(
+                            Arg::new("rkbin-base")
+                                .long("rkbin-base")
+                                .default_value(".")
+                                .help("Base directory for rkbin")
+                        )
+                        .arg(
+                            Arg::new("output")
+                                .short('o')
+                                .long("output")
+                                .default_value("download.bin")
+                                .help("Output file path")
+                        )
+                )
+                .subcommand(
+                    Command::new("env")
+                        .about("Build env.img (U-Boot environment) for device")
+                        .arg(Arg::new("device").required(true).help("Device profile name"))
+                        .arg(
+                            Arg::new("output")
+                                .short('o')
+                                .long("output")
+                                .default_value("env.img")
+                                .help("Output file path")
+                        )
+                        .arg(
+                            Arg::new("var")
+                                .long("var")
+                                .action(ArgAction::Append)
+                                .help("Additional environment variables (KEY=VALUE)")
+                        )
+                )
+                .subcommand(
+                    Command::new("rootfs")
+                        .about("Build rootfs.img from directory or tarball")
+                        .arg(Arg::new("source").required(true).help("Source directory or .tar.gz"))
+                        .arg(Arg::new("device").required(true).help("Device profile name"))
+                        .arg(
+                            Arg::new("output")
+                                .short('o')
+                                .long("output")
+                                .default_value("rootfs.img")
+                                .help("Output file path")
+                        )
+                )
+                .subcommand(Command::new("list-devices").about("List available device profiles"))
+        )
+        .subcommand(
+            Command::new("flash")
+                .about("Flash firmware to device")
+                .arg(Arg::new("file").required(true).help("Firmware file path"))
+        )
+        .subcommand(
+            Command::new("read")
+                .about("Read sectors from flash")
+                .arg(Arg::new("serial").long("serial").help("Filter by serial prefix"))
+                .arg(
+                    Arg::new("sector")
+                        .required(true)
+                        .value_parser(clap::value_parser!(u32))
+                        .help("Starting sector")
+                )
+                .arg(
+                    Arg::new("count")
+                        .required(true)
+                        .value_parser(clap::value_parser!(u32))
+                        .help("Number of sectors")
+                )
+                .arg(Arg::new("outfile").required(true).help("Output file path"))
+        )
+        .subcommand(
+            Command::new("erase")
+                .about("Erase sectors on flash")
+                .arg(Arg::new("serial").long("serial").help("Filter by serial prefix"))
+                .arg(
+                    Arg::new("sector")
+                        .required(true)
+                        .value_parser(clap::value_parser!(u32))
+                        .help("Starting sector")
+                )
+                .arg(
+                    Arg::new("count")
+                        .required(true)
+                        .value_parser(clap::value_parser!(u32))
+                        .help("Number of sectors")
+                )
+        )
+        .subcommand(
+            Command::new("reset")
+                .about("Reset device")
+                .arg(Arg::new("serial").long("serial").help("Filter by serial prefix"))
+        )
+}
+
+fn dispatch(matches: ArgMatches) {
+    let device = matches.get_one::<String>("device").map(|s| s.as_str());
+
+    match matches.subcommand() {
+        Some(("init", sub)) => {
+            let name = sub.get_one::<String>("name").unwrap();
+            let device_profile = sub.get_one::<String>("device-profile").unwrap();
+            cmd_init(name, device_profile);
+        }
+        Some(("device", sub)) => match sub.subcommand() {
+            Some(("list", _)) => cmd_device_list(),
+            Some(("shell", sub)) => {
+                let serial = sub.get_one::<String>("serial").map(|s| s.as_str());
+                cmd_device_shell(device, serial);
             }
-            DeviceAction::Serial { serial, action } => match action {
-                SerialAction::Read => cmd_serial_read(device, serial.as_deref()),
-                SerialAction::Write { value } => {
-                    cmd_serial_write(&value, device, serial.as_deref())
+            Some(("serial", sub)) => {
+                let serial = sub.get_one::<String>("serial").map(|s| s.as_str());
+                match sub.subcommand() {
+                    Some(("read", _)) => cmd_serial_read(device, serial),
+                    Some(("write", sub)) => {
+                        let value = sub.get_one::<String>("value").unwrap();
+                        cmd_serial_write(value, device, serial);
+                    }
+                    _ => unreachable!(),
                 }
-            },
+            }
+            _ => unreachable!(),
         },
-        Command::Firmware { action } => match action {
-            FirmwareAction::Info { file } => cmd_firmware_info(&file),
+        Some(("firmware", sub)) => match sub.subcommand() {
+            Some(("info", sub)) => {
+                let file = sub.get_one::<String>("file").unwrap();
+                cmd_firmware_info(file);
+            }
+            _ => unreachable!(),
         },
-        Command::Build { action } => match action {
-            BuildAction::Pack {
-                package_file,
-                base_dir,
-                output,
-                device,
-                model,
-                manufacturer,
-                chip_type,
-            } => cmd_build_pack(
-                &package_file,
-                &base_dir,
-                &output,
-                device.as_deref(),
-                model.as_deref(),
-                &manufacturer,
-                chip_type.clone(),
-            ),
-            BuildAction::Loader {
-                rkboot_ini,
-                rkbin_base,
-                output,
-            } => cmd_build_loader(&rkboot_ini, &rkbin_base, &output),
-            BuildAction::Env {
-                device,
-                output,
-                extra_vars,
-            } => cmd_build_env(&device, &output, &extra_vars),
-            BuildAction::Rootfs {
-                source,
-                device,
-                output,
-            } => cmd_build_rootfs(&source, &device, &output),
-            BuildAction::ListDevices => cmd_build_list_devices(),
+        Some(("build", sub)) => match sub.subcommand() {
+            Some(("pack", sub)) => {
+                let package_file = sub.get_one::<String>("package-file").unwrap();
+                let base_dir = sub.get_one::<String>("base-dir").unwrap();
+                let output = sub.get_one::<String>("output").unwrap();
+                let device_profile = sub.get_one::<String>("device-profile").map(|s| s.as_str());
+                let model = sub.get_one::<String>("model").map(|s| s.as_str());
+                let manufacturer = sub.get_one::<String>("manufacturer").unwrap();
+                let chip_type = sub.get_one::<u32>("chip-type").copied();
+                cmd_build_pack(
+                    package_file,
+                    base_dir,
+                    output,
+                    device_profile,
+                    model,
+                    manufacturer,
+                    chip_type,
+                );
+            }
+            Some(("loader", sub)) => {
+                let rkboot_ini = sub.get_one::<String>("rkboot-ini").unwrap();
+                let rkbin_base = sub.get_one::<String>("rkbin-base").unwrap();
+                let output = sub.get_one::<String>("output").unwrap();
+                cmd_build_loader(rkboot_ini, rkbin_base, output);
+            }
+            Some(("env", sub)) => {
+                let device_name = sub.get_one::<String>("device").unwrap();
+                let output = sub.get_one::<String>("output").unwrap();
+                let extra_vars: Vec<String> = sub
+                    .get_many::<String>("var")
+                    .unwrap_or_default()
+                    .map(|s| s.clone())
+                    .collect();
+                cmd_build_env(device_name, output, &extra_vars);
+            }
+            Some(("rootfs", sub)) => {
+                let source = sub.get_one::<String>("source").unwrap();
+                let device_name = sub.get_one::<String>("device").unwrap();
+                let output = sub.get_one::<String>("output").unwrap();
+                cmd_build_rootfs(source, device_name, output);
+            }
+            Some(("list-devices", _)) => cmd_build_list_devices(),
+            _ => unreachable!(),
         },
-        Command::Flash { file } => cmd_flash(&file, device),
-        Command::Read {
-            serial,
-            sector,
-            count,
-            outfile,
-        } => cmd_read(sector, count, &outfile, device, serial.as_deref()),
-        Command::Erase {
-            serial,
-            sector,
-            count,
-        } => cmd_erase(sector, count, device, serial.as_deref()),
-        Command::Reset { serial } => cmd_reset(device, serial.as_deref()),
+        Some(("flash", sub)) => {
+            let file = sub.get_one::<String>("file").unwrap();
+            cmd_flash(file, device);
+        }
+        Some(("read", sub)) => {
+            let serial = sub.get_one::<String>("serial").map(|s| s.as_str());
+            let sector = *sub.get_one::<u32>("sector").unwrap();
+            let count = *sub.get_one::<u32>("count").unwrap();
+            let outfile = sub.get_one::<String>("outfile").unwrap();
+            cmd_read(sector, count, outfile, device, serial);
+        }
+        Some(("erase", sub)) => {
+            let serial = sub.get_one::<String>("serial").map(|s| s.as_str());
+            let sector = *sub.get_one::<u32>("sector").unwrap();
+            let count = *sub.get_one::<u32>("count").unwrap();
+            cmd_erase(sector, count, device, serial);
+        }
+        Some(("reset", sub)) => {
+            let serial = sub.get_one::<String>("serial").map(|s| s.as_str());
+            cmd_reset(device, serial);
+        }
+        _ => {
+            eprintln!("No subcommand provided. Use --help for usage information.");
+            std::process::exit(1);
+        }
     }
+}
+
+fn main() {
+    let matches = build_cli().get_matches();
+    dispatch(matches);
 }

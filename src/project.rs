@@ -264,6 +264,8 @@ device = "pico-pro-max"
 
 [sources]
 rkbin = "~/rkbin"
+
+[build]
 "#;
         let config: ProjectConfig = facet_toml::from_str(toml).unwrap();
         assert_eq!(config.project.name, "test");

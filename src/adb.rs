@@ -344,15 +344,17 @@ impl AdbConn<Connected> {
         self.run_command_inner(cmd)
     }
 
-    /// Push a file to the device via ADB sync protocol.
+    /// Push a file to the device via ADB sync protocol (mode 0755).
     ///
     /// Uses the SYNC service: opens a "sync:" stream, then sends
     /// SEND → DATA chunks → DONE, and waits for OKAY/FAIL.
+    #[cfg(feature = "adb-vendor")]
     pub fn push_file(&self, data: &[u8], remote_path: &str) -> Result<()> {
-        self.push_file_inner(data, remote_path, 0o100_755)
+        self.push_file_with_mode(data, remote_path, 0o100_755)
     }
 
-    fn push_file_inner(&self, data: &[u8], remote_path: &str, mode: u32) -> Result<()> {
+    /// Push a file with an explicit Unix permission mode.
+    pub fn push_file_with_mode(&self, data: &[u8], remote_path: &str, mode: u32) -> Result<()> {
         // ADB sync protocol commands (4-byte ASCII)
         const SYNC_SEND: &[u8; 4] = b"SEND";
         const SYNC_DATA: &[u8; 4] = b"DATA";
@@ -459,6 +461,88 @@ impl AdbConn<Connected> {
         let _ = self.send_msg(&clse, &[]);
 
         Ok(())
+    }
+
+    /// Pull a file from the device via ADB sync protocol.
+    ///
+    /// Opens a "sync:" stream, sends RECV with the remote path, then
+    /// reads DATA chunks until DONE. Returns the file contents.
+    pub fn pull_file(&self, remote_path: &str) -> Result<Vec<u8>> {
+        const SYNC_RECV: &[u8; 4] = b"RECV";
+        const SYNC_DATA: &[u8; 4] = b"DATA";
+        const SYNC_DONE: &[u8; 4] = b"DONE";
+        const SYNC_FAIL: &[u8; 4] = b"FAIL";
+
+        let (local_id, remote_id) = self.open_stream("sync:")?;
+
+        // Send RECV request
+        let path_bytes = remote_path.as_bytes();
+        let mut frame = Vec::with_capacity(8 + path_bytes.len());
+        frame.extend_from_slice(SYNC_RECV);
+        #[allow(clippy::cast_possible_truncation)]
+        frame.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+        frame.extend_from_slice(path_bytes);
+
+        let msg = AdbMsg::new(A_WRTE, local_id, remote_id, &frame);
+        self.send_msg(&msg, &frame)?;
+
+        // Collect response: DATA chunks until DONE or FAIL
+        let mut file_data = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::Protocol(
+                    "Timeout waiting for sync response".to_string(),
+                ));
+            }
+            let (resp, payload) = match self.recv_msg(USB_TIMEOUT) {
+                Ok(r) => r,
+                Err(RecvError::Timeout) => continue,
+                Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
+            };
+            match resp.command {
+                A_OKAY => continue,
+                A_WRTE => {
+                    // Ack the transport WRTE
+                    let okay = AdbMsg::new(A_OKAY, local_id, remote_id, &[]);
+                    self.send_msg(&okay, &[])?;
+
+                    // Parse sync frames from the payload — may contain multiple
+                    let mut pos = 0;
+                    while pos + 8 <= payload.len() {
+                        let tag = &payload[pos..pos + 4];
+                        let len = u32::from_le_bytes([
+                            payload[pos + 4],
+                            payload[pos + 5],
+                            payload[pos + 6],
+                            payload[pos + 7],
+                        ]) as usize;
+                        pos += 8;
+
+                        if tag == SYNC_DATA {
+                            let end = (pos + len).min(payload.len());
+                            file_data.extend_from_slice(&payload[pos..end]);
+                            pos = end;
+                        } else if tag == SYNC_DONE {
+                            // Close stream and return
+                            let clse = AdbMsg::new(A_CLSE, local_id, remote_id, &[]);
+                            let _ = self.send_msg(&clse, &[]);
+                            return Ok(file_data);
+                        } else if tag == SYNC_FAIL {
+                            let end = (pos + len).min(payload.len());
+                            let err_msg = String::from_utf8_lossy(&payload[pos..end]).to_string();
+                            return Err(Error::Protocol(format!("ADB pull failed: {err_msg}")));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                A_CLSE => {
+                    return Err(Error::Protocol("Stream closed during pull".to_string()));
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Run a command on an already-connected session. Collects stdout.

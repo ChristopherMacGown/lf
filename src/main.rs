@@ -58,6 +58,35 @@ struct DeviceJson {
     manufacturer: Option<String>,
 }
 
+/// JSON-serializable firmware info.
+#[derive(Facet)]
+struct FirmwareInfoJson {
+    format: String,
+    chip_type: Option<String>,
+    model: String,
+    manufacturer: String,
+    entries: Vec<FirmwareEntryJson>,
+}
+
+#[derive(Facet)]
+struct FirmwareEntryJson {
+    name: String,
+    flash_offset: String,
+    data_size: u32,
+}
+
+/// JSON-serializable device hardware info.
+#[derive(Facet)]
+struct DeviceHwInfoJson {
+    sector_total: u32,
+    size_mb: u32,
+    block_size: u16,
+    page_size: u8,
+    ecc_bits: u8,
+    manufacturer: String,
+    capabilities: String,
+}
+
 fn cmd_device_list(reporter: &Reporter) {
     let devices = match usb_protocol::list_devices() {
         Ok(d) => d,
@@ -161,6 +190,35 @@ fn load_firmware(path: &str) -> firmware::Firmware {
 
 fn cmd_firmware_info(file: &str, reporter: &Reporter) {
     let fw = load_firmware(file);
+    if reporter.is_json() {
+        let info = FirmwareInfoJson {
+            format: if fw.rkfw_header.is_some() {
+                "RKFW".to_string()
+            } else {
+                "RKAF".to_string()
+            },
+            chip_type: fw
+                .rkfw_header
+                .as_ref()
+                .map(|h| format!("0x{:02x}", h.chip_type)),
+            model: fw.model.clone(),
+            manufacturer: fw.manufacturer.clone(),
+            entries: fw
+                .entries
+                .iter()
+                .map(|e| FirmwareEntryJson {
+                    name: e.name.clone(),
+                    flash_offset: format!("0x{:08x}", e.flash_offset),
+                    data_size: e.data_size,
+                })
+                .collect(),
+        };
+        match facet_json::to_string(&info) {
+            Ok(s) => println!("{s}"),
+            Err(e) => die(&format!("JSON serialization failed: {e}"), 1),
+        }
+        return;
+    }
     print_firmware_info(&fw, reporter);
 }
 
@@ -563,8 +621,8 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool, reporter: &Reporter
         }
 
         // ── Step 3: Build firmware package ──
-        reporter.status("\n[3/3] Building firmware package...");
-        // TODO: Build kernel, loader, env.img, and pack into update.img
+        reporter.status("\n[3/3] Firmware packaging not yet implemented.");
+        reporter.status("      Use `lf firmware pack <package-file>` to assemble an update.img from built components.");
         reporter.complete(&format!("Target built: {}", target.device));
         if device_profile.boot_medium == devices::BootMedium::SpiNand {
             reporter.status(&format!("  Rootfs: {}", rootfs_img.display()));
@@ -666,6 +724,67 @@ fn open_loader_or_die(
     }
 }
 
+fn cmd_device_push(
+    local_file: &str,
+    remote_path: &str,
+    mode: u32,
+    path: Option<&str>,
+    serial: Option<&str>,
+    reporter: &Reporter,
+) {
+    let data = match std::fs::read(local_file) {
+        Ok(d) => d,
+        Err(e) => die(&format!("Failed to read {local_file}: {e}"), 1),
+    };
+
+    let conn = match adb::AdbConn::open(path, serial) {
+        Ok(c) => c,
+        Err(e) => die_err(&e),
+    };
+    let conn = match conn.connect() {
+        Ok(c) => c,
+        Err(e) => die_err(&e),
+    };
+
+    reporter.status(&format!(
+        "Pushing {local_file} ({} bytes) to {remote_path} (mode {:o})...",
+        data.len(),
+        mode
+    ));
+    if let Err(e) = conn.push_file_with_mode(&data, remote_path, mode) {
+        die_err(&e);
+    }
+    reporter.complete(&format!("Pushed to {remote_path}"));
+}
+
+fn cmd_device_pull(
+    remote_path: &str,
+    local_file: &str,
+    path: Option<&str>,
+    serial: Option<&str>,
+    reporter: &Reporter,
+) {
+    let conn = match adb::AdbConn::open(path, serial) {
+        Ok(c) => c,
+        Err(e) => die_err(&e),
+    };
+    let conn = match conn.connect() {
+        Ok(c) => c,
+        Err(e) => die_err(&e),
+    };
+
+    reporter.status(&format!("Pulling {remote_path}..."));
+    let data = match conn.pull_file(remote_path) {
+        Ok(d) => d,
+        Err(e) => die_err(&e),
+    };
+
+    if let Err(e) = std::fs::write(local_file, &data) {
+        die(&format!("Failed to write {local_file}: {e}"), 1);
+    }
+    reporter.complete(&format!("Pulled {} bytes to {local_file}", data.len()));
+}
+
 fn cmd_device_shell(path: Option<&str>, serial: Option<&str>) {
     let conn = match adb::AdbConn::open(path, serial) {
         Ok(c) => c,
@@ -757,6 +876,23 @@ fn cmd_device_info(path: Option<&str>, serial: Option<&str>, reporter: &Reporter
         Err(e) => die_err(&e),
     };
     let cap_u16 = u16::from_le_bytes([cap[0], cap[1]]);
+
+    if reporter.is_json() {
+        let info = DeviceHwInfoJson {
+            sector_total: flash_info.sector_total,
+            size_mb: flash_info.sector_total / 2048,
+            block_size: flash_info.block_size,
+            page_size: flash_info.page_size,
+            ecc_bits: flash_info.ecc_bits,
+            manufacturer: format!("0x{:02x}", flash_info.manufacturer),
+            capabilities: format!("0x{cap_u16:04x}"),
+        };
+        match facet_json::to_string(&info) {
+            Ok(s) => println!("{s}"),
+            Err(e) => die(&format!("JSON serialization failed: {e}"), 1),
+        }
+        return;
+    }
 
     reporter.status("Flash info:");
     reporter.status(&format!(
@@ -892,7 +1028,7 @@ fn cmd_flash(
                 n => {
                     die(
                         &format!(
-                            "Found {n} running devices; use --device or --serial to select one"
+                            "Found {n} running devices; use --device or --serial to select one.\nRun `lf device list` to see available devices."
                         ),
                         3,
                     );
@@ -934,6 +1070,9 @@ fn cmd_flash(
     };
     if let Err(e) = flash::upgrade_firmware(&dev, &fw, &opts, reporter) {
         reporter.report(Report::Error(&e));
+        if !skip_unchanged {
+            eprintln!("hint: To resume a partial flash, re-run with --skip-unchanged");
+        }
         std::process::exit(e.exit_code());
     }
 }
@@ -1354,9 +1493,47 @@ fn build_cli() -> Command {
                 .subcommand(Command::new("profiles").about("List available device profiles"))
                 .subcommand(shell_command("shell"))
                 .subcommand(
+                    Command::new("push")
+                        .about("Push a file to the device over ADB")
+                        .arg(serial_arg())
+                        .arg(Arg::new("file").required(true).help("Local file to push"))
+                        .arg(
+                            Arg::new("remote-path")
+                                .required(true)
+                                .help("Destination path on device"),
+                        )
+                        .arg(
+                            Arg::new("mode")
+                                .long("mode")
+                                .default_value("755")
+                                .help("Unix permission mode in octal (default: 755)"),
+                        ),
+                )
+                .subcommand(
+                    Command::new("pull")
+                        .about("Pull a file from the device over ADB")
+                        .arg(serial_arg())
+                        .arg(
+                            Arg::new("remote-path")
+                                .required(true)
+                                .help("Path on device to pull"),
+                        )
+                        .arg(
+                            Arg::new("file")
+                                .required(true)
+                                .help("Local destination file"),
+                        ),
+                )
+                .subcommand(
                     Command::new("info")
                         .about("Show flash geometry and device capabilities")
-                        .arg(serial_arg()),
+                        .arg(serial_arg())
+                        .arg(
+                            Arg::new("json")
+                                .long("json")
+                                .action(ArgAction::SetTrue)
+                                .help("Output as JSON"),
+                        ),
                 )
                 .subcommand(
                     Command::new("serial")
@@ -1466,7 +1643,13 @@ fn build_cli() -> Command {
                 .subcommand(
                     Command::new("info")
                         .about("Show firmware image contents")
-                        .arg(Arg::new("file").required(true).help("Firmware file path")),
+                        .arg(Arg::new("file").required(true).help("Firmware file path"))
+                        .arg(
+                            Arg::new("json")
+                                .long("json")
+                                .action(ArgAction::SetTrue)
+                                .help("Output as JSON"),
+                        ),
                 )
                 .subcommand(
                     Command::new("pack")
@@ -1595,6 +1778,18 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
         .get_one::<String>("device")
         .map(std::string::String::as_str);
 
+    // Validate --device looks like a USB port path (e.g. "1-2.3"), not a /dev/ path
+    if let Some(d) = device
+        && d.starts_with("/dev/")
+    {
+        die(
+            &format!(
+                "Invalid device path: {d}\nExpected a USB port path like '1-2.3' from `lf device list`, not a /dev/ path."
+            ),
+            2,
+        );
+    }
+
     match matches.subcommand() {
         Some(("init", sub)) => {
             let name = sub.get_one::<String>("name").expect("required by clap");
@@ -1670,11 +1865,42 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
             Some(("list", sub)) => dispatch_device_list(sub, reporter),
             Some(("profiles", _)) => cmd_build_list_devices(reporter),
             Some(("shell", sub)) => dispatch_shell(sub, device),
+            Some(("push", sub)) => {
+                let serial = sub
+                    .get_one::<String>("serial")
+                    .map(std::string::String::as_str);
+                let file = sub.get_one::<String>("file").expect("required by clap");
+                let remote_path = sub
+                    .get_one::<String>("remote-path")
+                    .expect("required by clap");
+                let mode_str = sub.get_one::<String>("mode").expect("has default");
+                let perms = u32::from_str_radix(mode_str, 8).unwrap_or_else(|_| {
+                    die(&format!("Invalid octal mode: {mode_str}"), 2);
+                });
+                // ADB sync mode = regular file (0o100000) | permission bits
+                let mode = 0o100_000 | perms;
+                cmd_device_push(file, remote_path, mode, device, serial, reporter);
+            }
+            Some(("pull", sub)) => {
+                let serial = sub
+                    .get_one::<String>("serial")
+                    .map(std::string::String::as_str);
+                let remote_path = sub
+                    .get_one::<String>("remote-path")
+                    .expect("required by clap");
+                let file = sub.get_one::<String>("file").expect("required by clap");
+                cmd_device_pull(remote_path, file, device, serial, reporter);
+            }
             Some(("info", sub)) => {
                 let serial = sub
                     .get_one::<String>("serial")
                     .map(std::string::String::as_str);
-                cmd_device_info(device, serial, reporter);
+                if sub.get_flag("json") {
+                    let json_reporter = Reporter::new(OutputMode::Json);
+                    cmd_device_info(device, serial, &json_reporter);
+                } else {
+                    cmd_device_info(device, serial, reporter);
+                }
             }
             Some(("serial", sub)) => {
                 let serial = sub
@@ -1738,7 +1964,12 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
         Some(("firmware", sub)) => match sub.subcommand() {
             Some(("info", sub)) => {
                 let file = sub.get_one::<String>("file").expect("required by clap");
-                cmd_firmware_info(file, reporter);
+                if sub.get_flag("json") {
+                    let json_reporter = Reporter::new(OutputMode::Json);
+                    cmd_firmware_info(file, &json_reporter);
+                } else {
+                    cmd_firmware_info(file, reporter);
+                }
             }
             Some(("pack", sub)) => dispatch_pack(sub, reporter),
             Some(("unpack", sub)) => {
@@ -1765,7 +1996,22 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
 }
 
 fn main() {
-    let matches = build_cli().get_matches();
+    let matches = match build_cli().try_get_matches() {
+        Ok(m) => m,
+        Err(e) => {
+            // If clap failed, check if any arg is an existing file — suggest `lf flash`
+            if let Some(file) = std::env::args()
+                .skip(1)
+                .find(|a| !a.starts_with('-') && Path::new(a).is_file())
+            {
+                // Print clap's error (with fuzzy suggestions) then our hint
+                let _ = e.print();
+                eprintln!("\nhint: Did you mean `lf flash {file}`?");
+                std::process::exit(2);
+            }
+            e.exit();
+        }
+    };
 
     let mode = if matches.get_flag("quiet") {
         OutputMode::Quiet

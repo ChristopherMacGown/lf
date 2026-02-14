@@ -251,16 +251,15 @@ pub fn build_firmware_from_package(
 ) -> Result<Vec<u8>> {
     let entries = parse_package_file(package_file)?;
 
-    // Find special entries
+    // Classify entries
     let mut boot_entry: Option<&PackageEntry> = None;
-    let mut parameter_entry: Option<&PackageEntry> = None;
+    let mut pkg_file_entry: Option<&PackageEntry> = None;
     let mut partition_entries = Vec::new();
 
     for entry in &entries {
         match entry.name.as_str() {
-            "package-file" => {} // Skip self-reference
+            "package-file" => pkg_file_entry = Some(entry),
             "bootloader" => boot_entry = Some(entry),
-            "parameter" => parameter_entry = Some(entry),
             _ => partition_entries.push(entry),
         }
     }
@@ -270,7 +269,6 @@ pub fn build_firmware_from_package(
 
     // Default offsets if no device profile provided (RV1106 SPI-NAND layout)
     let default_offsets: std::collections::HashMap<String, u32> = [
-        ("parameter".to_string(), 0x00_000_000),
         ("env".to_string(), 0x00_000_000),
         ("idblock".to_string(), 0x00_000_200),
         ("uboot".to_string(), 0x00_000_400),
@@ -286,22 +284,18 @@ pub fn build_firmware_from_package(
 
     let offsets = partition_offsets.unwrap_or(&default_offsets);
 
+    // Partition entries get their flash offset from the device profile
     for entry in &partition_entries {
-        // Find flash offset for this partition
-        let flash_offset = offsets.get(&entry.name).copied().unwrap_or(0xFFFF_FFFF); // 0xFFFF_FFFF means "don't flash this"
-
+        let flash_offset = offsets.get(&entry.name).copied().unwrap_or(0xFFFF_FFFF);
         rkaf_entries.push((entry.name.clone(), entry.path.clone(), flash_offset));
     }
 
-    // Add parameter entry if present
-    if let Some(param) = parameter_entry {
-        let flash_offset = offsets
-            .get("parameter")
-            .or_else(|| offsets.get("env"))
-            .copied()
-            .unwrap_or(0x00_000_000);
-
-        rkaf_entries.insert(0, (param.name.clone(), param.path.clone(), flash_offset));
+    // package-file and bootloader are included in the RKAF with skip marker
+    if let Some(pkg) = pkg_file_entry {
+        rkaf_entries.push((pkg.name.clone(), pkg.path.clone(), 0xFFFF_FFFF));
+    }
+    if let Some(boot) = &boot_entry {
+        rkaf_entries.push((boot.name.clone(), boot.path.clone(), 0xFFFF_FFFF));
     }
 
     // Build RKAF

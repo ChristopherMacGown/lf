@@ -335,6 +335,16 @@ pub fn list_devices() -> Vec<&'static str> {
     DEVICES.iter().map(|d| d.name).collect()
 }
 
+/// RKFW chip type: SoC name without "RV" prefix, as 4 ASCII bytes big-endian.
+/// e.g. RV1106 → "1106" → 0x31313036
+pub fn rkfw_chip_type(profile: &DeviceProfile) -> u32 {
+    let name = match profile.soc {
+        SocType::RV1103 => b"1103",
+        SocType::RV1106 => b"1106",
+    };
+    u32::from_be_bytes(*name)
+}
+
 /// Build a partition name -> sector offset map for a device
 pub fn partition_map(profile: &DeviceProfile) -> HashMap<String, u32> {
     profile

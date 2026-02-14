@@ -284,10 +284,8 @@ fn cmd_build_pack(
         .or_else(|| device_profile.map(|d| d.name))
         .unwrap_or("Luckfox");
 
-    let chip_type = chip_type_opt.unwrap_or({
-        // Both RV1103 and RV1106 use chip code 0x36 (RK1106) for rkImageMaker
-        0x36
-    });
+    let chip_type =
+        chip_type_opt.unwrap_or_else(|| device_profile.map_or(0x36, devices::rkfw_chip_type));
 
     let partition_offsets = device_profile.map(devices::partition_map);
 
@@ -723,7 +721,7 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool, reporter: &Reporter
         let mut pkg_lines = Vec::new();
         pkg_lines.push("package-file\tpackage-file".to_string());
         pkg_lines.push("bootloader\tdownload.bin".to_string());
-        pkg_lines.push("parameter\tenv.img".to_string());
+        pkg_lines.push("env\tenv.img".to_string());
 
         // Conditional entries — only include files that exist
         let conditional_entries: &[(&str, &str)] = &[
@@ -765,7 +763,7 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool, reporter: &Reporter
             &target_build_dir,
             model,
             manufacturer,
-            0x36, // RV1103/RV1106 chip code for rkImageMaker
+            devices::rkfw_chip_type(device_profile),
             Some(&partition_offsets),
         ) {
             Ok(data) => data,

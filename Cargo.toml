@@ -20,6 +20,7 @@ facet = "0.43"
 facet-toml = "0.43"
 tempfile = "3"
 facet-json = "0.43"
+sha2 = "0.10.9"
 
 [dev-dependencies]
 

@@ -204,6 +204,7 @@ pub fn generate_dockerfile(
 }
 
 /// Build rootfs using Docker buildx with layer caching
+#[allow(clippy::too_many_lines)]
 pub fn build_rootfs_docker(
     config: &RootfsConfig,
     project_root: &Path,
@@ -284,10 +285,11 @@ pub fn build_rootfs_docker(
         arch => arch, // Pass through for other architectures
     };
 
-    reporter.status("Building Docker image with layer caching...");
-    reporter.status(&format!("  Platform: {platform}"));
-    let build_output = Command::new("docker")
-        .arg("buildx")
+    reporter.status("Building rootfs Docker image...");
+    reporter.verbose(&format!("  Platform: {platform}"));
+
+    let mut cmd = Command::new("docker");
+    cmd.arg("buildx")
         .arg("build")
         .arg("--platform")
         .arg(platform)
@@ -298,17 +300,38 @@ pub fn build_rootfs_docker(
         .arg(format!("type=local,dest={}", cache_dir.display()))
         .arg("-t")
         .arg(&image_tag)
-        .arg(temp_dir.path())
-        .output()
-        .map_err(|e| Error::Build(format!("Failed to execute docker buildx: {e}")))?;
+        .arg(temp_dir.path());
 
-    if !build_output.status.success() {
-        let stderr = String::from_utf8_lossy(&build_output.stderr);
-        return Err(Error::Build(format!("Docker build failed: {stderr}")));
+    if reporter.is_verbose() {
+        // Stream output directly to terminal
+        let status = cmd
+            .status()
+            .map_err(|e| Error::Build(format!("Failed to execute docker buildx: {e}")))?;
+        if !status.success() {
+            return Err(Error::Build("Docker rootfs build failed".to_string()));
+        }
+    } else {
+        // Capture output — only show on failure
+        let build_output = cmd
+            .output()
+            .map_err(|e| Error::Build(format!("Failed to execute docker buildx: {e}")))?;
+        if !build_output.status.success() {
+            let stderr = String::from_utf8_lossy(&build_output.stderr);
+            let tail: String = stderr
+                .lines()
+                .rev()
+                .take(20)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(Error::Build(format!("Docker rootfs build failed:\n{tail}")));
+        }
     }
 
     // Extract rootfs tarball from container
-    reporter.status("Extracting rootfs tarball...");
+    reporter.verbose("Extracting rootfs tarball...");
 
     // Create temporary container
     let create_output = Command::new("docker")

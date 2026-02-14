@@ -42,6 +42,20 @@ mod build_pipeline {
     }
 
     #[test]
+    fn init_default_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let r = lf_in_dir(&["init", "test-fw"], dir.path());
+        r.succeeds().stdout_contains("pico-pro-max");
+
+        let content = std::fs::read_to_string(dir.path().join("test-fw/lf.toml"))
+            .expect("read lf.toml");
+        assert!(
+            content.contains("pico-pro-max"),
+            "Default profile should be pico-pro-max"
+        );
+    }
+
+    #[test]
     fn init_existing_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
         // Create the target directory first so init sees it already exists

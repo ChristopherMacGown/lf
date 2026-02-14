@@ -11,15 +11,18 @@ use std::process::Command;
 /// Rockusb config fragment — always applied last so rockusb is guaranteed.
 const ROCKUSB_FRAGMENT: &str = "\
 CONFIG_CMD_ROCKUSB=y
+CONFIG_USB_FUNCTION_ROCKUSB=y
 CONFIG_USB_GADGET=y
+CONFIG_USB_GADGET_DOWNLOAD=y
 CONFIG_USB_DWC3_GADGET=y
 CONFIG_USB_DWC3=y
-CONFIG_USB_GADGET_DOWNLOAD=y
 CONFIG_DM_USB=y
 CONFIG_USB_GADGET_DUALSPEED=y
 CONFIG_USB_GADGET_VENDOR_NUM=0x2207
 CONFIG_USB_GADGET_PRODUCT_NUM=0x110c
 CONFIG_USB=y
+CONFIG_FASTBOOT_BUF_ADDR=0x800800
+CONFIG_FASTBOOT_BUF_SIZE=0x04000000
 ";
 
 const DOCKER_IMAGE: &str = "lf-uboot-builder";
@@ -78,9 +81,8 @@ pub fn build_uboot(
 
     reporter.status("Compiling U-Boot in Docker...");
 
-    // Run Docker
-    let status = Command::new("docker")
-        .arg("run")
+    let mut cmd = Command::new("docker");
+    cmd.arg("run")
         .arg("--rm")
         .args(["--platform", "linux/amd64"])
         // Mount U-Boot source read-only
@@ -92,42 +94,57 @@ pub fn build_uboot(
         // Mount output directory writable
         .args(["-v", &format!("{}:/output", output_dir.display())])
         .arg(DOCKER_IMAGE)
-        .args(["bash", "-c", &script])
-        .status()
-        .map_err(|e| Error::Build(format!("Failed to run docker: {e}")))?;
+        .args(["bash", "-c", &script]);
 
-    if !status.success() {
-        return Err(Error::Build(format!(
-            "U-Boot build failed (exit code {:?})",
-            status.code()
-        )));
+    if reporter.is_verbose() {
+        // Stream stdout/stderr directly to terminal
+        let status = cmd
+            .status()
+            .map_err(|e| Error::Build(format!("Failed to run docker: {e}")))?;
+        if !status.success() {
+            return Err(Error::Build(format!(
+                "U-Boot build failed (exit code {:?})",
+                status.code()
+            )));
+        }
+    } else {
+        // Capture output — only show on failure
+        let output = cmd
+            .output()
+            .map_err(|e| Error::Build(format!("Failed to run docker: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail: String = stderr
+                .lines()
+                .rev()
+                .take(20)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(Error::Build(format!(
+                "U-Boot build failed (exit code {:?}):\n{tail}",
+                output.status.code()
+            )));
+        }
     }
 
     // Verify outputs exist
     let uboot_img = output_dir.join("uboot.img");
-    let idblock_img = output_dir.join("idblock.img");
 
     if !uboot_img.exists() {
         return Err(Error::Build(
             "U-Boot build did not produce uboot.img".to_string(),
         ));
     }
-    if !idblock_img.exists() {
-        return Err(Error::Build(
-            "U-Boot build did not produce idblock.img".to_string(),
-        ));
-    }
 
-    Ok(UBootOutput {
-        uboot_img,
-        idblock_img,
-    })
+    Ok(UBootOutput { uboot_img })
 }
 
 /// Paths to the U-Boot build outputs.
 pub struct UBootOutput {
     pub uboot_img: PathBuf,
-    pub idblock_img: PathBuf,
 }
 
 /// Find the cross-compile prefix inside the toolchain directory.
@@ -203,7 +220,15 @@ pub fn discover_toolchain(explicit: Option<&Path>, rkbin: &Path) -> Result<PathB
         }
     }
 
-    // 3. Environment variable
+    // 3. Default cache location (~/.cache/lf/luckfox-sdk/tools/linux/toolchain/)
+    if let Ok(home) = std::env::var("HOME") {
+        let cache_tc = PathBuf::from(home).join(".cache/lf/luckfox-sdk/tools/linux/toolchain");
+        if let Some(tc) = find_toolchain_in(&cache_tc) {
+            return Ok(tc);
+        }
+    }
+
+    // 4. Environment variable
     if let Ok(val) = std::env::var("LF_TOOLCHAIN") {
         let p = PathBuf::from(&val);
         if p.exists() {
@@ -250,11 +275,15 @@ fn ensure_docker_image(reporter: &Reporter) -> Result<()> {
 
     reporter.status(&format!("Building Docker image {DOCKER_IMAGE}..."));
 
-    // Build the image
+    // Build the image — includes all host tools needed by U-Boot's
+    // make.sh, fit_nodes.sh, compress.sh, and Makefile.lib.
     let dockerfile = "\
 FROM --platform=linux/amd64 ubuntu:22.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    make gcc bc python3 bison flex libssl-dev device-tree-compiler \
+    make gcc libc6-dev bc python3 bison flex \
+    libssl-dev openssl \
+    device-tree-compiler \
+    lzma lz4 bzip2 xz-utils \
     && rm -rf /var/lib/apt/lists/*
 ";
 
@@ -299,36 +328,43 @@ fn generate_build_script(profile: &DeviceProfile, cross_compile: &str) -> String
 
     // Copy source to writable directory (source mount is read-only)
     script.push_str("set -e\n");
+    script.push_str("mkdir -p /build\n");
     script.push_str("cp -a /mnt/uboot-src /build/u-boot\n");
-    // Symlink rkbin as sibling (make.sh expects ../rkbin/)
-    script.push_str("ln -s /mnt/rkbin /build/rkbin\n");
+    // Copy rkbin as sibling (make.sh expects ../rkbin/).
+    // Must be a real copy, not a symlink — scripts/spl.sh creates a tmp/
+    // directory inside rkbin during post-processing.
+    script.push_str("cp -a /mnt/rkbin /build/rkbin\n");
 
-    // Write rockusb config fragment
-    script.push_str("cat > /build/lf-rockusb.config << 'ROCKUSB_EOF'\n");
+    // Write rockusb config fragment into configs/ so Kconfig merge finds it
+    script.push_str("cat > /build/u-boot/configs/lf-rockusb.config << 'ROCKUSB_EOF'\n");
     script.push_str(ROCKUSB_FRAGMENT);
     script.push_str("ROCKUSB_EOF\n");
 
-    // Configure: base defconfig + medium fragment + rockusb (always last)
+    // Configure: base defconfig + medium fragment + rockusb (always last).
+    // Pipe yes "" to accept defaults for any new Kconfig symbols.
     let _ = write!(
         script,
         "cd /build/u-boot\n\
-         make {defconfig} {medium} /build/lf-rockusb.config\n",
+         yes \"\" | make {defconfig} {medium} lf-rockusb.config\n",
         defconfig = profile.uboot_defconfig,
         medium = profile.uboot_medium_fragment,
     );
 
-    // Compile
-    let _ = write!(
+    // Compile + post-process via make.sh.
+    // Pass CROSS_COMPILE as a CLI arg — make.sh has its own select_toolchain()
+    // that ignores the env var and falls back to hardcoded ../prebuilts/gcc/
+    // paths which don't exist in Docker.
+    //
+    // With no board arg and an existing .config, make.sh compiles and then
+    // runs pack_images (FIT path for RV1106 → produces uboot.img).
+    let _ = writeln!(
         script,
         "export CROSS_COMPILE={cross_compile}\n\
-         make -j$(nproc)\n"
+         ./make.sh CROSS_COMPILE={cross_compile}"
     );
 
-    // Post-process (creates uboot.img + idblock.img via FIT/SPL scripts)
-    script.push_str("./make.sh --spl-new\n");
-
-    // Copy outputs
-    script.push_str("cp uboot.img idblock.img /output/\n");
+    // Copy uboot.img to output (always produced by pack_images)
+    script.push_str("cp uboot.img /output/\n");
 
     script
 }
@@ -353,11 +389,11 @@ mod tests {
             profile,
             "/mnt/toolchain/bin/arm-rockchip830-linux-uclibcgnueabihf-",
         );
+        assert!(script.contains("make rv1106_defconfig rk-sfc.config lf-rockusb.config"));
         assert!(script.contains(
-            "make rv1106_defconfig rk-sfc.config /build/lf-rockusb.config"
+            "./make.sh CROSS_COMPILE=/mnt/toolchain/bin/arm-rockchip830-linux-uclibcgnueabihf-"
         ));
-        assert!(script.contains("./make.sh --spl-new"));
-        assert!(script.contains("cp uboot.img idblock.img /output/"));
+        assert!(script.contains("cp uboot.img /output/"));
     }
 
     #[test]

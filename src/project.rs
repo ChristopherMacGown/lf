@@ -30,6 +30,7 @@ pub struct ProjectInfo {
 pub struct Sources {
     pub rkbin: PathBuf,
     pub toolchain: Option<PathBuf>,
+    pub uboot: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Facet)]
@@ -134,6 +135,9 @@ pub fn load_config(path: &Path) -> Result<ProjectConfig> {
     if let Some(ref p) = config.sources.toolchain {
         config.sources.toolchain = Some(expand_tilde(p));
     }
+    if let Some(ref p) = config.sources.uboot {
+        config.sources.uboot = Some(expand_tilde(p));
+    }
 
     Ok(config)
 }
@@ -160,112 +164,40 @@ name = "{project_name}"
 device = "{device}"
 
 [sources]
-# Path to rkbin repository (binary blobs)
-rkbin = "~/rkbin"
+rkbin = "~/.cache/lf/rkbin"
+toolchain = "~/.cache/lf/luckfox-sdk/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf"
+uboot = "~/.cache/lf/luckfox-sdk/sysdrv/source/uboot/u-boot"
 
-# Kernel configuration
-[kernel]
-repo = "https://github.com/LuckfoxTECH/luckfox-pico"
-branch = "main"
-# Or use local path: path = "../kernel"
-# Or use prebuilt: prebuilt = "prebuilt/boot.img"
-
-# U-Boot configuration
 [uboot]
-repo = "https://github.com/LuckfoxTECH/luckfox-pico"
-branch = "main"
-# Or use prebuilt: prebuilt = "prebuilt/uboot.img"
+# Built from sources.uboot by default (with rockusb always enabled).
+# prebuilt = "prebuilt/uboot.img"
 
-# Rootfs variants
-[rootfs.alpine-minimal]
+[rootfs.alpine]
 type = "alpine"
 version = "3.21"
 arch = "armv7"
-packages = [
-    "openrc",
-    "agetty",
-    "dropbear",
-    "mtd-utils-ubi"
-]
+packages = ["openrc", "agetty", "dropbear"]
 init = "openrc"
-overlay = "rootfs-overlay/"
-scripts = ["scripts/setup-alpine.sh"]
+overlay = "overlay/"
 
-[rootfs.ubuntu-full]
-type = "ubuntu"
-version = "22.04"
-arch = "armhf"
-packages = [
-    "systemd",
-    "openssh-server",
-    "vim",
-    "htop"
-]
-init = "systemd"
-overlay = "rootfs-overlay/"
-scripts = ["scripts/setup-ubuntu.sh"]
-
-# Build targets
 [[targets]]
 device = "{device}"
-rootfs = "alpine-minimal"
-description = "Alpine-based minimal firmware"
+rootfs = "alpine"
 
-# Build configuration
 [build]
-model = "CustomFirmware"
-manufacturer = "MyCompany"
-output = "output/update.img"
-docker = true
-builder = "lf-builder"
-
-# Custom U-Boot environment variables (optional)
-[env]
-# custom_var = "value"
 "#
     )
 }
 
 /// Initialize project directory structure
 pub fn init_project_structure(root: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(root.join("sources/kernel"))?;
-    fs::create_dir_all(root.join("sources/uboot"))?;
-    fs::create_dir_all(root.join("sources/rootfs"))?;
-    fs::create_dir_all(root.join("rootfs-overlay/etc"))?;
-    fs::create_dir_all(root.join("rootfs-overlay/usr/bin"))?;
-    fs::create_dir_all(root.join("scripts"))?;
-    fs::create_dir_all(root.join("configs/kernel"))?;
-    fs::create_dir_all(root.join("configs/uboot"))?;
-    fs::create_dir_all(root.join("patches/kernel"))?;
-    fs::create_dir_all(root.join("patches/uboot"))?;
-    fs::create_dir_all(root.join("build"))?;
-    fs::create_dir_all(root.join("output"))?;
+    fs::create_dir_all(root.join("overlay"))?;
 
     // Create .gitignore
-    let gitignore = root.join(".gitignore");
-    fs::write(gitignore, "build/\noutput/\n.lf-cache/\n*.img\n*.bin\n")?;
-
-    // Create sample scripts
-    let alpine_setup = root.join("scripts/setup-alpine.sh");
     fs::write(
-        &alpine_setup,
-        "#!/bin/sh\n# Alpine rootfs setup script\nset -e\n\necho \"Setting up Alpine rootfs...\"\n",
+        root.join(".gitignore"),
+        "build/\n.lf-cache/\n*.img\n*.bin\n",
     )?;
-
-    let ubuntu_setup = root.join("scripts/setup-ubuntu.sh");
-    fs::write(
-        &ubuntu_setup,
-        "#!/bin/bash\n# Ubuntu rootfs setup script\nset -e\n\necho \"Setting up Ubuntu rootfs...\"\n",
-    )?;
-
-    // Make scripts executable
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o755);
-        fs::set_permissions(&alpine_setup, perms.clone())?;
-        fs::set_permissions(&ubuntu_setup, perms)?;
-    }
 
     Ok(())
 }
@@ -297,9 +229,10 @@ rkbin = "~/rkbin"
         let toml = generate_default_config("my-fw", "pico-pro-max");
         let config: ProjectConfig = facet_toml::from_str(&toml).expect("unwrap");
         assert_eq!(config.project.name, "my-fw");
-        assert_eq!(config.rootfs.len(), 2);
-        assert!(config.rootfs.contains_key("alpine-minimal"));
-        assert!(config.rootfs.contains_key("ubuntu-full"));
+        assert_eq!(config.rootfs.len(), 1);
+        assert!(config.rootfs.contains_key("alpine"));
         assert_eq!(config.targets.len(), 1);
+        assert_eq!(config.targets[0].device, "pico-pro-max");
+        assert_eq!(config.targets[0].rootfs.as_deref(), Some("alpine"));
     }
 }

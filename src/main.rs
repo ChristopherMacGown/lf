@@ -164,6 +164,45 @@ fn cmd_firmware_info(file: &str, reporter: &Reporter) {
     print_firmware_info(&fw, reporter);
 }
 
+fn cmd_firmware_unpack(file: &str, output_dir: &str, reporter: &Reporter) {
+    let fw = load_firmware(file);
+    print_firmware_info(&fw, reporter);
+
+    let out = Path::new(output_dir);
+    if let Err(e) = std::fs::create_dir_all(out) {
+        die(&format!("Failed to create output directory: {e}"), 1);
+    }
+
+    // Extract boot section if present
+    if let Some(boot) = fw.boot_data() {
+        let boot_path = out.join("boot.bin");
+        if let Err(e) = std::fs::write(&boot_path, boot) {
+            die(&format!("Failed to write {}: {e}", boot_path.display()), 1);
+        }
+        reporter.status(&format!("  Extracted boot.bin ({} bytes)", boot.len()));
+    }
+
+    // Extract each partition entry
+    for entry in &fw.entries {
+        let data = match fw.entry_data(entry) {
+            Ok(d) => d,
+            Err(e) => die_err(&e),
+        };
+        // Use the entry name as filename, sanitizing path separators
+        let name = entry.name.replace('/', "_").replace('\\', "_");
+        let entry_path = out.join(&name);
+        if let Err(e) = std::fs::write(&entry_path, data) {
+            die(&format!("Failed to write {}: {e}", entry_path.display()), 1);
+        }
+        reporter.status(&format!("  Extracted {name} ({} bytes)", data.len()));
+    }
+
+    reporter.complete(&format!(
+        "Unpacked {} entries to {output_dir}",
+        fw.entries.len()
+    ));
+}
+
 fn cmd_build_pack(
     package_file: &str,
     base_dir: &str,
@@ -1123,6 +1162,34 @@ fn cmd_reset(path: Option<&str>, serial: Option<&str>, reporter: &Reporter) {
     reporter.complete("Device reset");
 }
 
+// ── Command definition helpers (shared between canonical and alias locations) ──
+
+fn serial_arg() -> Arg {
+    Arg::new("serial")
+        .long("serial")
+        .env("LF_SERIAL")
+        .help("Filter by serial prefix")
+}
+
+fn device_list_command(name: &'static str) -> Command {
+    Command::new(name)
+        .about("List connected Rockchip devices")
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Output as JSON"),
+        )
+}
+
+fn shell_command(name: &'static str) -> Command {
+    Command::new(name)
+        .about("Open interactive ADB shell")
+        .arg(serial_arg())
+}
+
+// ── CLI definition ──────────────────────────────────────────────────
+
 #[allow(clippy::too_many_lines)]
 fn build_cli() -> Command {
     Command::new("lf")
@@ -1162,6 +1229,7 @@ fn build_cli() -> Command {
                 .global(true)
                 .help("Disable colored output"),
         )
+        // ── Primary commands ──
         .subcommand(
             Command::new("init")
                 .about("Initialize a new firmware project")
@@ -1174,77 +1242,8 @@ fn build_cli() -> Command {
                 ),
         )
         .subcommand(
-            Command::new("device")
-                .about("Device management")
-                .subcommand_required(true)
-                .arg_required_else_help(true)
-                .subcommand(
-                    Command::new("list")
-                        .about("List connected Rockchip devices")
-                        .arg(
-                            Arg::new("json")
-                                .long("json")
-                                .action(ArgAction::SetTrue)
-                                .help("Output as JSON"),
-                        ),
-                )
-                .subcommand(
-                    Command::new("shell")
-                        .about("Open interactive ADB shell")
-                        .arg(
-                            Arg::new("serial")
-                                .long("serial")
-                                .env("LF_SERIAL")
-                                .help("Filter by serial prefix"),
-                        ),
-                )
-                .subcommand(
-                    Command::new("info")
-                        .about("Show flash geometry and device capabilities")
-                        .arg(
-                            Arg::new("serial")
-                                .long("serial")
-                                .env("LF_SERIAL")
-                                .help("Filter by serial prefix"),
-                        ),
-                )
-                .subcommand(
-                    Command::new("serial")
-                        .about("Read or write device serial number (vendor storage)")
-                        .subcommand_required(true)
-                        .arg_required_else_help(true)
-                        .arg(
-                            Arg::new("serial")
-                                .long("serial")
-                                .env("LF_SERIAL")
-                                .help("Filter by serial prefix"),
-                        )
-                        .subcommand(Command::new("read").about("Read serial from vendor storage"))
-                        .subcommand(
-                            Command::new("write")
-                                .about("Write serial to vendor storage")
-                                .arg(
-                                    Arg::new("value")
-                                        .required(true)
-                                        .help("Serial number to write"),
-                                ),
-                        ),
-                ),
-        )
-        .subcommand(
-            Command::new("firmware")
-                .about("Firmware image inspection")
-                .subcommand_required(true)
-                .arg_required_else_help(true)
-                .subcommand(
-                    Command::new("info")
-                        .about("Show firmware image contents")
-                        .arg(Arg::new("file").required(true).help("Firmware file path")),
-                ),
-        )
-        .subcommand(
             Command::new("build")
-                .about("Build firmware image from components")
+                .about("Build firmware components")
                 .arg(
                     Arg::new("variant")
                         .long("variant")
@@ -1255,46 +1254,6 @@ fn build_cli() -> Command {
                         .long("clean")
                         .action(ArgAction::SetTrue)
                         .help("Clean build artifacts before building"),
-                )
-                .subcommand(
-                    Command::new("pack")
-                        .about("Build firmware from package-file")
-                        .arg(
-                            Arg::new("package-file")
-                                .required(true)
-                                .help("Path to package-file"),
-                        )
-                        .arg(
-                            Arg::new("base-dir")
-                                .long("base-dir")
-                                .default_value(".")
-                                .help("Base directory containing image files"),
-                        )
-                        .arg(
-                            Arg::new("output")
-                                .short('o')
-                                .long("output")
-                                .default_value("update.img")
-                                .help("Output file path"),
-                        )
-                        .arg(
-                            Arg::new("device-profile")
-                                .long("profile")
-                                .help("Device profile name (e.g., pico-pro-max)"),
-                        )
-                        .arg(Arg::new("model").long("model").help("Model name"))
-                        .arg(
-                            Arg::new("manufacturer")
-                                .long("manufacturer")
-                                .default_value("Luckfox")
-                                .help("Manufacturer name"),
-                        )
-                        .arg(
-                            Arg::new("chip-type")
-                                .long("chip-type")
-                                .value_parser(clap::value_parser!(u32))
-                                .help("Chip type (0x36 for RV1106/RV1103)"),
-                        ),
                 )
                 .subcommand(
                     Command::new("loader")
@@ -1360,18 +1319,12 @@ fn build_cli() -> Command {
                                 .default_value("rootfs.img")
                                 .help("Output file path"),
                         ),
-                )
-                .subcommand(Command::new("list-profiles").about("List available device profiles")),
+                ),
         )
         .subcommand(
             Command::new("flash")
-                .about("Flash firmware to device")
-                .arg(
-                    Arg::new("serial")
-                        .long("serial")
-                        .env("LF_SERIAL")
-                        .help("Filter by serial prefix"),
-                )
+                .about("Flash firmware to device (handles maskrom automatically)")
+                .arg(serial_arg())
                 .arg(
                     Arg::new("dry-run")
                         .long("dry-run")
@@ -1393,109 +1346,182 @@ fn build_cli() -> Command {
                 .arg(Arg::new("file").required(true).help("Firmware file path")),
         )
         .subcommand(
-            Command::new("read")
-                .about("Read sectors from flash")
-                .arg(
-                    Arg::new("serial")
-                        .long("serial")
-                        .env("LF_SERIAL")
-                        .help("Filter by serial prefix"),
+            Command::new("device")
+                .about("Device management and low-level operations")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .subcommand(device_list_command("list"))
+                .subcommand(Command::new("profiles").about("List available device profiles"))
+                .subcommand(shell_command("shell"))
+                .subcommand(
+                    Command::new("info")
+                        .about("Show flash geometry and device capabilities")
+                        .arg(serial_arg()),
                 )
-                .arg(
-                    Arg::new("sector")
-                        .required(true)
-                        .value_parser(clap::value_parser!(u32))
-                        .help("Starting sector (1 sector = 512 bytes)"),
+                .subcommand(
+                    Command::new("serial")
+                        .about("Read or write device serial number (vendor storage)")
+                        .subcommand_required(true)
+                        .arg_required_else_help(true)
+                        .arg(serial_arg())
+                        .subcommand(Command::new("read").about("Read serial from vendor storage"))
+                        .subcommand(
+                            Command::new("write")
+                                .about("Write serial to vendor storage")
+                                .arg(
+                                    Arg::new("value")
+                                        .required(true)
+                                        .help("Serial number to write"),
+                                ),
+                        ),
                 )
-                .arg(
-                    Arg::new("count")
-                        .required(true)
-                        .value_parser(clap::value_parser!(u32))
-                        .help("Number of sectors (1 sector = 512 bytes; 2048 = 1 MB)"),
+                .subcommand(
+                    Command::new("read")
+                        .about("Read sectors from flash")
+                        .arg(serial_arg())
+                        .arg(
+                            Arg::new("sector")
+                                .required(true)
+                                .value_parser(clap::value_parser!(u32))
+                                .help("Starting sector (1 sector = 512 bytes)"),
+                        )
+                        .arg(
+                            Arg::new("count")
+                                .required(true)
+                                .value_parser(clap::value_parser!(u32))
+                                .help("Number of sectors (1 sector = 512 bytes; 2048 = 1 MB)"),
+                        )
+                        .arg(Arg::new("outfile").required(true).help("Output file path")),
                 )
-                .arg(Arg::new("outfile").required(true).help("Output file path")),
-        )
-        .subcommand(
-            Command::new("erase")
-                .about("Erase sectors on flash")
-                .arg(
-                    Arg::new("serial")
-                        .long("serial")
-                        .env("LF_SERIAL")
-                        .help("Filter by serial prefix"),
+                .subcommand(
+                    Command::new("write")
+                        .about("Write raw data to flash at a given sector")
+                        .arg(serial_arg())
+                        .arg(
+                            Arg::new("sector")
+                                .required(true)
+                                .value_parser(clap::value_parser!(u32))
+                                .help("Starting sector (1 sector = 512 bytes)"),
+                        )
+                        .arg(Arg::new("file").required(true).help("File to write")),
                 )
-                .arg(
-                    Arg::new("force")
-                        .short('f')
-                        .long("force")
-                        .action(ArgAction::SetTrue)
-                        .help("Skip confirmation prompt"),
+                .subcommand(
+                    Command::new("erase")
+                        .about("Erase sectors on flash")
+                        .arg(serial_arg())
+                        .arg(
+                            Arg::new("force")
+                                .short('f')
+                                .long("force")
+                                .action(ArgAction::SetTrue)
+                                .help("Skip confirmation prompt"),
+                        )
+                        .arg(
+                            Arg::new("dry-run")
+                                .long("dry-run")
+                                .action(ArgAction::SetTrue)
+                                .help("Show what would be erased without erasing"),
+                        )
+                        .arg(
+                            Arg::new("sector")
+                                .required(true)
+                                .value_parser(clap::value_parser!(u32))
+                                .help("Starting sector (1 sector = 512 bytes)"),
+                        )
+                        .arg(
+                            Arg::new("count")
+                                .required(true)
+                                .value_parser(clap::value_parser!(u32))
+                                .help("Number of sectors (1 sector = 512 bytes; 2048 = 1 MB)"),
+                        ),
                 )
-                .arg(
-                    Arg::new("dry-run")
-                        .long("dry-run")
-                        .action(ArgAction::SetTrue)
-                        .help("Show what would be erased without erasing"),
+                .subcommand(
+                    Command::new("boot")
+                        .about("Upload a boot loader to a device in maskrom mode")
+                        .arg(serial_arg())
+                        .arg(Arg::new("file").required(true).help("Loader binary file")),
                 )
-                .arg(
-                    Arg::new("sector")
-                        .required(true)
-                        .value_parser(clap::value_parser!(u32))
-                        .help("Starting sector (1 sector = 512 bytes)"),
+                .subcommand(
+                    Command::new("reset")
+                        .about("Reset device")
+                        .arg(serial_arg()),
                 )
-                .arg(
-                    Arg::new("count")
-                        .required(true)
-                        .value_parser(clap::value_parser!(u32))
-                        .help("Number of sectors (1 sector = 512 bytes; 2048 = 1 MB)"),
+                .subcommand(
+                    Command::new("wait-for-boot")
+                        .about("Wait for a device to appear in loader mode")
+                        .arg(
+                            Arg::new("timeout")
+                                .long("timeout")
+                                .value_parser(clap::value_parser!(u64))
+                                .default_value("30")
+                                .help("Timeout in seconds"),
+                        ),
                 ),
         )
         .subcommand(
-            Command::new("write")
-                .about("Write raw data to flash at a given sector")
-                .arg(
-                    Arg::new("serial")
-                        .long("serial")
-                        .env("LF_SERIAL")
-                        .help("Filter by serial prefix"),
+            Command::new("firmware")
+                .about("Firmware image operations")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .subcommand(
+                    Command::new("info")
+                        .about("Show firmware image contents")
+                        .arg(Arg::new("file").required(true).help("Firmware file path")),
                 )
-                .arg(
-                    Arg::new("sector")
-                        .required(true)
-                        .value_parser(clap::value_parser!(u32))
-                        .help("Starting sector (1 sector = 512 bytes)"),
+                .subcommand(
+                    Command::new("pack")
+                        .about(
+                            "Build firmware image from package-file (tab-separated: name<TAB>path)",
+                        )
+                        .arg(
+                            Arg::new("package-file")
+                                .required(true)
+                                .help("Path to package-file"),
+                        )
+                        .arg(
+                            Arg::new("base-dir")
+                                .long("base-dir")
+                                .default_value(".")
+                                .help("Base directory containing image files"),
+                        )
+                        .arg(
+                            Arg::new("output")
+                                .short('o')
+                                .long("output")
+                                .default_value("update.img")
+                                .help("Output file path"),
+                        )
+                        .arg(
+                            Arg::new("device-profile")
+                                .long("profile")
+                                .help("Device profile name (e.g., pico-pro-max)"),
+                        )
+                        .arg(Arg::new("model").long("model").help("Model name"))
+                        .arg(
+                            Arg::new("manufacturer")
+                                .long("manufacturer")
+                                .default_value("Luckfox")
+                                .help("Manufacturer name"),
+                        )
+                        .arg(
+                            Arg::new("chip-type")
+                                .long("chip-type")
+                                .value_parser(clap::value_parser!(u32))
+                                .help("Chip type (0x36 for RV1106/RV1103)"),
+                        ),
                 )
-                .arg(Arg::new("file").required(true).help("File to write")),
-        )
-        .subcommand(
-            Command::new("reset").about("Reset device").arg(
-                Arg::new("serial")
-                    .long("serial")
-                    .env("LF_SERIAL")
-                    .help("Filter by serial prefix"),
-            ),
-        )
-        .subcommand(
-            Command::new("wait-for-device")
-                .about("Wait for a device to appear in loader mode")
-                .arg(
-                    Arg::new("timeout")
-                        .long("timeout")
-                        .value_parser(clap::value_parser!(u64))
-                        .default_value("30")
-                        .help("Timeout in seconds"),
+                .subcommand(
+                    Command::new("unpack")
+                        .about("Extract partitions from firmware image")
+                        .arg(Arg::new("file").required(true).help("Firmware file path"))
+                        .arg(
+                            Arg::new("output")
+                                .short('o')
+                                .long("output")
+                                .default_value(".")
+                                .help("Output directory"),
+                        ),
                 ),
-        )
-        .subcommand(
-            Command::new("boot")
-                .about("Upload a boot loader to a device in maskrom mode")
-                .arg(
-                    Arg::new("serial")
-                        .long("serial")
-                        .env("LF_SERIAL")
-                        .help("Filter by serial prefix"),
-                )
-                .arg(Arg::new("file").required(true).help("Loader binary file")),
         )
         .subcommand(
             Command::new("completions")
@@ -1507,27 +1533,60 @@ fn build_cli() -> Command {
                         .help("Target shell"),
                 ),
         )
-        .subcommand(Command::new("list-profiles").about("List available device profiles"))
+        // ── Convenience aliases ──
         .subcommand(
-            Command::new("list-devices")
-                .about("List connected Rockchip devices")
-                .arg(
-                    Arg::new("json")
-                        .long("json")
-                        .action(ArgAction::SetTrue)
-                        .help("Output as JSON"),
-                ),
+            device_list_command("ls").about("List connected devices (alias for `device list`)"),
         )
         .subcommand(
-            Command::new("ls")
-                .about("List connected Rockchip devices")
-                .arg(
-                    Arg::new("json")
-                        .long("json")
-                        .action(ArgAction::SetTrue)
-                        .help("Output as JSON"),
-                ),
+            shell_command("shell").about("Open interactive ADB shell (alias for `device shell`)"),
         )
+}
+
+// ── Dispatch helpers ─────────────────────────────────────────────────
+
+fn dispatch_device_list(sub: &ArgMatches, reporter: &Reporter) {
+    let list_reporter = if sub.get_flag("json") {
+        Reporter::new(OutputMode::Json)
+    } else {
+        return cmd_device_list(reporter);
+    };
+    cmd_device_list(&list_reporter);
+}
+
+fn dispatch_shell(sub: &ArgMatches, device: Option<&str>) {
+    let serial = sub
+        .get_one::<String>("serial")
+        .map(std::string::String::as_str);
+    cmd_device_shell(device, serial);
+}
+
+#[allow(clippy::expect_used)] // expect() calls guarded by clap required(true)
+fn dispatch_pack(sub: &ArgMatches, reporter: &Reporter) {
+    let package_file = sub
+        .get_one::<String>("package-file")
+        .expect("required by clap");
+    let base_dir = sub.get_one::<String>("base-dir").expect("required by clap");
+    let output = sub.get_one::<String>("output").expect("required by clap");
+    let device_profile = sub
+        .get_one::<String>("device-profile")
+        .map(std::string::String::as_str);
+    let model = sub
+        .get_one::<String>("model")
+        .map(std::string::String::as_str);
+    let manufacturer = sub
+        .get_one::<String>("manufacturer")
+        .expect("required by clap");
+    let chip_type = sub.get_one::<u32>("chip-type").copied();
+    cmd_build_pack(
+        package_file,
+        base_dir,
+        output,
+        device_profile,
+        model,
+        manufacturer,
+        chip_type,
+        reporter,
+    );
 }
 
 #[allow(clippy::too_many_lines, clippy::expect_used)] // expect() calls guarded by clap required(true)
@@ -1544,82 +1603,10 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                 .expect("required by clap");
             cmd_init(name, device_profile, reporter);
         }
-        Some(("device", sub)) => match sub.subcommand() {
-            Some(("list", sub)) => {
-                let list_reporter = if sub.get_flag("json") {
-                    Reporter::new(OutputMode::Json)
-                } else {
-                    return cmd_device_list(reporter);
-                };
-                cmd_device_list(&list_reporter);
-            }
-            Some(("shell", sub)) => {
-                let serial = sub
-                    .get_one::<String>("serial")
-                    .map(std::string::String::as_str);
-                cmd_device_shell(device, serial);
-            }
-            Some(("info", sub)) => {
-                let serial = sub
-                    .get_one::<String>("serial")
-                    .map(std::string::String::as_str);
-                cmd_device_info(device, serial, reporter);
-            }
-            Some(("serial", sub)) => {
-                let serial = sub
-                    .get_one::<String>("serial")
-                    .map(std::string::String::as_str);
-                match sub.subcommand() {
-                    Some(("read", _)) => cmd_serial_read(device, serial),
-                    Some(("write", sub)) => {
-                        let value = sub.get_one::<String>("value").expect("required by clap");
-                        cmd_serial_write(value, device, serial);
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            _ => unreachable!(),
-        },
-        Some(("firmware", sub)) => match sub.subcommand() {
-            Some(("info", sub)) => {
-                let file = sub.get_one::<String>("file").expect("required by clap");
-                cmd_firmware_info(file, reporter);
-            }
-            _ => unreachable!(),
-        },
         Some(("build", sub)) => {
-            // Check if a subcommand was provided
-            if sub.subcommand().is_some() {
-                // Handle subcommands
-                match sub.subcommand() {
-                    Some(("pack", sub)) => {
-                        let package_file = sub
-                            .get_one::<String>("package-file")
-                            .expect("required by clap");
-                        let base_dir = sub.get_one::<String>("base-dir").expect("required by clap");
-                        let output = sub.get_one::<String>("output").expect("required by clap");
-                        let device_profile = sub
-                            .get_one::<String>("device-profile")
-                            .map(std::string::String::as_str);
-                        let model = sub
-                            .get_one::<String>("model")
-                            .map(std::string::String::as_str);
-                        let manufacturer = sub
-                            .get_one::<String>("manufacturer")
-                            .expect("required by clap");
-                        let chip_type = sub.get_one::<u32>("chip-type").copied();
-                        cmd_build_pack(
-                            package_file,
-                            base_dir,
-                            output,
-                            device_profile,
-                            model,
-                            manufacturer,
-                            chip_type,
-                            reporter,
-                        );
-                    }
-                    Some(("loader", sub)) => {
+            if let Some(subcmd) = sub.subcommand() {
+                match subcmd {
+                    ("loader", sub) => {
                         let rkboot_ini = sub
                             .get_one::<String>("rkboot-ini")
                             .expect("required by clap");
@@ -1629,7 +1616,7 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                         let output = sub.get_one::<String>("output").expect("required by clap");
                         cmd_build_loader(rkboot_ini, rkbin_base, output, reporter);
                     }
-                    Some(("env", sub)) => {
+                    ("env", sub) => {
                         let device_name =
                             sub.get_one::<String>("profile").expect("required by clap");
                         let output = sub.get_one::<String>("output").expect("required by clap");
@@ -1640,18 +1627,16 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                             .collect();
                         cmd_build_env(device_name, output, &extra_vars, reporter);
                     }
-                    Some(("rootfs", sub)) => {
+                    ("rootfs", sub) => {
                         let source = sub.get_one::<String>("source").expect("required by clap");
                         let device_name =
                             sub.get_one::<String>("profile").expect("required by clap");
                         let output = sub.get_one::<String>("output").expect("required by clap");
                         cmd_build_rootfs(source, device_name, output, reporter);
                     }
-                    Some(("list-profiles", _)) => cmd_build_list_devices(reporter),
                     _ => unreachable!(),
                 }
             } else {
-                // No subcommand - run full build from lf.toml
                 let target = sub
                     .get_one::<String>("variant")
                     .map(std::string::String::as_str);
@@ -1681,63 +1666,95 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                 &flash_reporter,
             );
         }
-        Some(("read", sub)) => {
-            let serial = sub
-                .get_one::<String>("serial")
-                .map(std::string::String::as_str);
-            let sector = *sub.get_one::<u32>("sector").expect("required by clap");
-            let count = *sub.get_one::<u32>("count").expect("required by clap");
-            let outfile = sub.get_one::<String>("outfile").expect("required by clap");
-            cmd_read(sector, count, outfile, device, serial, reporter);
-        }
-        Some(("erase", sub)) => {
-            let serial = sub
-                .get_one::<String>("serial")
-                .map(std::string::String::as_str);
-            let force = sub.get_flag("force");
-            let dry_run = sub.get_flag("dry-run");
-            let sector = *sub.get_one::<u32>("sector").expect("required by clap");
-            let count = *sub.get_one::<u32>("count").expect("required by clap");
-            cmd_erase(sector, count, force, dry_run, device, serial, reporter);
-        }
-        Some(("write", sub)) => {
-            let serial = sub
-                .get_one::<String>("serial")
-                .map(std::string::String::as_str);
-            let sector = *sub.get_one::<u32>("sector").expect("required by clap");
-            let file = sub.get_one::<String>("file").expect("required by clap");
-            cmd_write(sector, file, device, serial, reporter);
-        }
-        Some(("reset", sub)) => {
-            let serial = sub
-                .get_one::<String>("serial")
-                .map(std::string::String::as_str);
-            cmd_reset(device, serial, reporter);
-        }
-        Some(("wait-for-device", sub)) => {
-            let timeout = *sub.get_one::<u64>("timeout").expect("has default");
-            cmd_wait_for_device(device, timeout, reporter);
-        }
-        Some(("boot", sub)) => {
-            let serial = sub
-                .get_one::<String>("serial")
-                .map(std::string::String::as_str);
-            let file = sub.get_one::<String>("file").expect("required by clap");
-            cmd_boot(file, device, serial, reporter);
-        }
+        Some(("device", sub)) => match sub.subcommand() {
+            Some(("list", sub)) => dispatch_device_list(sub, reporter),
+            Some(("profiles", _)) => cmd_build_list_devices(reporter),
+            Some(("shell", sub)) => dispatch_shell(sub, device),
+            Some(("info", sub)) => {
+                let serial = sub
+                    .get_one::<String>("serial")
+                    .map(std::string::String::as_str);
+                cmd_device_info(device, serial, reporter);
+            }
+            Some(("serial", sub)) => {
+                let serial = sub
+                    .get_one::<String>("serial")
+                    .map(std::string::String::as_str);
+                match sub.subcommand() {
+                    Some(("read", _)) => cmd_serial_read(device, serial),
+                    Some(("write", sub)) => {
+                        let value = sub.get_one::<String>("value").expect("required by clap");
+                        cmd_serial_write(value, device, serial);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Some(("read", sub)) => {
+                let serial = sub
+                    .get_one::<String>("serial")
+                    .map(std::string::String::as_str);
+                let sector = *sub.get_one::<u32>("sector").expect("required by clap");
+                let count = *sub.get_one::<u32>("count").expect("required by clap");
+                let outfile = sub.get_one::<String>("outfile").expect("required by clap");
+                cmd_read(sector, count, outfile, device, serial, reporter);
+            }
+            Some(("write", sub)) => {
+                let serial = sub
+                    .get_one::<String>("serial")
+                    .map(std::string::String::as_str);
+                let sector = *sub.get_one::<u32>("sector").expect("required by clap");
+                let file = sub.get_one::<String>("file").expect("required by clap");
+                cmd_write(sector, file, device, serial, reporter);
+            }
+            Some(("erase", sub)) => {
+                let serial = sub
+                    .get_one::<String>("serial")
+                    .map(std::string::String::as_str);
+                let force = sub.get_flag("force");
+                let dry_run = sub.get_flag("dry-run");
+                let sector = *sub.get_one::<u32>("sector").expect("required by clap");
+                let count = *sub.get_one::<u32>("count").expect("required by clap");
+                cmd_erase(sector, count, force, dry_run, device, serial, reporter);
+            }
+            Some(("boot", sub)) => {
+                let serial = sub
+                    .get_one::<String>("serial")
+                    .map(std::string::String::as_str);
+                let file = sub.get_one::<String>("file").expect("required by clap");
+                cmd_boot(file, device, serial, reporter);
+            }
+            Some(("reset", sub)) => {
+                let serial = sub
+                    .get_one::<String>("serial")
+                    .map(std::string::String::as_str);
+                cmd_reset(device, serial, reporter);
+            }
+            Some(("wait-for-boot", sub)) => {
+                let timeout = *sub.get_one::<u64>("timeout").expect("has default");
+                cmd_wait_for_device(device, timeout, reporter);
+            }
+            _ => unreachable!(),
+        },
+        Some(("firmware", sub)) => match sub.subcommand() {
+            Some(("info", sub)) => {
+                let file = sub.get_one::<String>("file").expect("required by clap");
+                cmd_firmware_info(file, reporter);
+            }
+            Some(("pack", sub)) => dispatch_pack(sub, reporter),
+            Some(("unpack", sub)) => {
+                let file = sub.get_one::<String>("file").expect("required by clap");
+                let output = sub.get_one::<String>("output").expect("required by clap");
+                cmd_firmware_unpack(file, output, reporter);
+            }
+            _ => unreachable!(),
+        },
         Some(("completions", sub)) => {
             let shell = sub.get_one::<String>("shell").expect("required by clap");
             cmd_completions(shell);
         }
-        Some(("list-profiles", _)) => cmd_build_list_devices(reporter),
-        Some(("list-devices" | "ls", sub)) => {
-            let list_reporter = if sub.get_flag("json") {
-                Reporter::new(OutputMode::Json)
-            } else {
-                return cmd_device_list(reporter);
-            };
-            cmd_device_list(&list_reporter);
-        }
+        // Aliases
+        Some(("ls", sub)) => dispatch_device_list(sub, reporter),
+        Some(("shell", sub)) => dispatch_shell(sub, device),
         _ => {
             die(
                 &"No subcommand provided. Use --help for usage information.",

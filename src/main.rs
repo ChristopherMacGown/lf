@@ -687,26 +687,100 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool, reporter: &Reporter
         }
 
         // ── Step 3: Build firmware package ──
-        reporter.status("\n[3/3] Firmware packaging not yet implemented.");
-        reporter.status("      Use `lf firmware pack <package-file>` to assemble an update.img from built components.");
-        reporter.complete(&format!("Target built: {}", target.device));
-        if device_profile.boot_medium == devices::BootMedium::SpiNand {
-            reporter.status(&format!("  Rootfs: {}", rootfs_img.display()));
-        } else {
-            reporter.status(&format!("  Rootfs tarball: {}", rootfs_tarball.display()));
+        reporter.status("\n[3/3] Packaging firmware...");
+
+        // 3a. Build download.bin (boot loader)
+        let rkbin_base = project_root.join(&config.sources.rkbin);
+        let rkboot_config = loader::rkboot_config_from_profile(device_profile);
+        let download_data = match loader::build_download_bin(&rkboot_config, &rkbin_base) {
+            Ok(data) => data,
+            Err(e) => die_err(&e),
+        };
+        let download_path = target_build_dir.join("download.bin");
+        if let Err(e) = std::fs::write(&download_path, &download_data) {
+            die(&format!("Failed to write download.bin: {e}"), 1);
         }
-        if uboot_dir.join("uboot.img").exists() {
-            reporter.status(&format!(
-                "  U-Boot: {}",
-                uboot_dir.join("uboot.img").display()
-            ));
+        reporter.status(&format!("  download.bin: {} bytes", download_data.len()));
+
+        // 3b. Build env.img
+        let extra_vars: Vec<(String, String)> = config
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let env_txt = env::generate_env_txt(device_profile, &extra_vars);
+        let env_size = match device_profile.boot_medium {
+            devices::BootMedium::SpiNand => 256 * 1024,
+            devices::BootMedium::SdCard => 32 * 1024,
+        };
+        let env_img_path = target_build_dir.join("env.img");
+        if let Err(e) = env::build_env_img(&env_txt, &env_img_path, env_size) {
+            die_err(&e);
         }
-        if uboot_dir.join("idblock.img").exists() {
-            reporter.status(&format!(
-                "  IDBlock: {}",
-                uboot_dir.join("idblock.img").display()
-            ));
+        reporter.status(&format!("  env.img: {env_size} bytes"));
+
+        // 3c. Write package-file
+        let mut pkg_lines = Vec::new();
+        pkg_lines.push("package-file\tpackage-file".to_string());
+        pkg_lines.push("bootloader\tdownload.bin".to_string());
+        pkg_lines.push("parameter\tenv.img".to_string());
+
+        // Conditional entries — only include files that exist
+        let conditional_entries: &[(&str, &str)] = &[
+            ("idblock", "uboot/idblock.img"),
+            ("uboot", "uboot/uboot.img"),
+            ("boot", "boot.img"),
+            ("rootfs", "rootfs.img"),
+            ("oem", "oem.img"),
+            ("userdata", "userdata.img"),
+        ];
+        for &(name, path) in conditional_entries {
+            if target_build_dir.join(path).exists() {
+                pkg_lines.push(format!("{name}\t{path}"));
+            } else if name == "rootfs" && device_profile.boot_medium == devices::BootMedium::SpiNand
+            {
+                reporter.status(&format!(
+                    "  Warning: {path} not found, firmware will be incomplete"
+                ));
+            }
         }
+
+        let pkg_content = pkg_lines.join("\n") + "\n";
+        let pkg_file_path = target_build_dir.join("package-file");
+        if let Err(e) = std::fs::write(&pkg_file_path, &pkg_content) {
+            die(&format!("Failed to write package-file: {e}"), 1);
+        }
+
+        // 3d. Build firmware image
+        let model = build_config.model.as_deref().unwrap_or(device_profile.name);
+        let manufacturer = build_config.manufacturer.as_deref().unwrap_or("Luckfox");
+        let partition_offsets = devices::partition_map(device_profile);
+
+        let fw_output = output_dir.join(format!("{}-update.img", target.device));
+        reporter.status(&format!("  Model: {model}"));
+        reporter.status(&format!("  Manufacturer: {manufacturer}"));
+
+        let fw_data = match build::build_firmware_from_package(
+            &pkg_file_path,
+            &target_build_dir,
+            model,
+            manufacturer,
+            0x36, // RV1103/RV1106 chip code for rkImageMaker
+            Some(&partition_offsets),
+        ) {
+            Ok(data) => data,
+            Err(e) => die_err(&e),
+        };
+
+        if let Err(e) = build::write_file(&fw_output, &fw_data) {
+            die_err(&error::Error::from(e));
+        }
+
+        reporter.complete(&format!(
+            "Firmware written to {} ({} bytes)",
+            fw_output.display(),
+            fw_data.len()
+        ));
     }
 
     reporter.complete("Build complete!");

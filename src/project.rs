@@ -110,13 +110,32 @@ impl Default for BuildConfig {
     }
 }
 
+/// Expand leading `~` or `~/` in a path to the user's home directory.
+fn expand_tilde(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if (s == "~" || s.starts_with("~/"))
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(&s[2..]);
+    }
+    p.to_path_buf()
+}
+
 /// Load project configuration from lf.toml
 pub fn load_config(path: &Path) -> Result<ProjectConfig> {
     let content = fs::read_to_string(path)
         .map_err(|e| Error::Config(format!("Failed to read {}: {e}", path.display())))?;
 
-    facet_toml::from_str(&content)
-        .map_err(|e| Error::Config(format!("Failed to parse {}: {e}", path.display())))
+    let mut config: ProjectConfig = facet_toml::from_str(&content)
+        .map_err(|e| Error::Config(format!("Failed to parse {}: {e}", path.display())))?;
+
+    // Expand ~ in paths
+    config.sources.rkbin = expand_tilde(&config.sources.rkbin);
+    if let Some(ref p) = config.sources.toolchain {
+        config.sources.toolchain = Some(expand_tilde(p));
+    }
+
+    Ok(config)
 }
 
 /// Find lf.toml in current directory or parents

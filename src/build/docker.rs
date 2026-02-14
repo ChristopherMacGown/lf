@@ -74,17 +74,13 @@ fn generate_alpine_dockerfile(
         && init == "openrc"
     {
         dockerfile.push_str(
-            "\n# Configure OpenRC\n\
-                 RUN rc-update add devfs sysinit && \\\n\
-                     rc-update add dmesg sysinit && \\\n\
-                     rc-update add mdev sysinit && \\\n\
-                     rc-update add bootmisc boot && \\\n\
-                     rc-update add hostname boot && \\\n\
-                     rc-update add sysctl boot && \\\n\
-                     rc-update add syslog boot && \\\n\
-                     rc-update add mount-ro shutdown && \\\n\
-                     rc-update add killprocs shutdown && \\\n\
-                     rc-update add savecache shutdown\n",
+            "\n# Configure OpenRC (best-effort: available services vary by Alpine version)\n\
+                 RUN for svc in \\\n\
+                       devfs:sysinit dmesg:sysinit mdev:sysinit \\\n\
+                       bootmisc:boot hostname:boot sysctl:boot syslog:boot \\\n\
+                       mount-ro:shutdown killprocs:shutdown savecache:shutdown; do \\\n\
+                       rc-update add \"${svc%%:*}\" \"${svc##*:}\" 2>/dev/null || true; \\\n\
+                     done\n",
         );
     }
 

@@ -29,6 +29,7 @@ pub struct ProjectInfo {
 #[derive(Debug, Clone, Facet)]
 pub struct Sources {
     pub rkbin: PathBuf,
+    pub toolchain: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Facet)]

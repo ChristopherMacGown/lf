@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::project::RootfsConfig;
+use crate::reporter::Reporter;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -212,6 +213,7 @@ pub fn build_rootfs_docker(
     project_root: &Path,
     output_tarball: &Path,
     cache_dir: &Path,
+    reporter: &Reporter,
 ) -> Result<()> {
     // Resolve overlay path
     let overlay_path = config.overlay.as_ref().map(|p| project_root.join(p));
@@ -286,8 +288,8 @@ pub fn build_rootfs_docker(
         arch => arch, // Pass through for other architectures
     };
 
-    println!("Building Docker image with layer caching...");
-    println!("  Platform: {platform}");
+    reporter.status("Building Docker image with layer caching...");
+    reporter.status(&format!("  Platform: {platform}"));
     let build_output = Command::new("docker")
         .arg("buildx")
         .arg("build")
@@ -310,7 +312,7 @@ pub fn build_rootfs_docker(
     }
 
     // Extract rootfs tarball from container
-    println!("Extracting rootfs tarball...");
+    reporter.status("Extracting rootfs tarball...");
 
     // Create temporary container
     let create_output = Command::new("docker")

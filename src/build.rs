@@ -1,6 +1,7 @@
 // Firmware image building (RKAF packing + RKFW wrapping)
 
 pub mod docker;
+pub mod uboot;
 
 use crate::error::{Error, Result};
 use crate::firmware::{RKAF_ENTRY_SIZE, RKAF_HEADER_SIZE, RKFW_HEADER_SIZE};

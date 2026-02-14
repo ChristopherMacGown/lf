@@ -1,6 +1,8 @@
 // Firmware image building (RKAF packing + RKFW wrapping)
 
 pub mod docker;
+pub mod fit;
+pub mod kernel;
 pub mod uboot;
 
 use crate::error::{Error, Result};
@@ -272,11 +274,10 @@ pub fn build_firmware_from_package(
         ("env".to_string(), 0x00_000_000),
         ("idblock".to_string(), 0x00_000_200),
         ("uboot".to_string(), 0x00_000_400),
-        ("vnvm".to_string(), 0x00_000_800),
-        ("boot".to_string(), 0x00_000C00),
-        ("oem".to_string(), 0x00_002C00),
-        ("userdata".to_string(), 0x00_011C00),
-        ("rootfs".to_string(), 0x00_016C00),
+        ("boot".to_string(), 0x00_000_800),
+        ("oem".to_string(), 0x00_002_800),
+        ("userdata".to_string(), 0x00_011_800),
+        ("rootfs".to_string(), 0x00_016_800),
     ]
     .iter()
     .cloned()

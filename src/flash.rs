@@ -81,6 +81,24 @@ impl Reportable for PartitionSkip<'_> {
     }
 }
 
+struct EraseProgress<'a> {
+    name: &'a str,
+    erased: u32,
+    total: u32,
+}
+
+impl Reportable for EraseProgress<'_> {
+    fn text(&self) -> Cow<'_, str> {
+        #[allow(clippy::cast_possible_truncation)]
+        let pct = if self.total == 0 {
+            100
+        } else {
+            (u64::from(self.erased) * 100 / u64::from(self.total)) as u32
+        };
+        format!("Erasing {} {}% ({}/{} sectors)", self.name, pct, self.erased, self.total).into()
+    }
+}
+
 struct WriteProgress<'a> {
     name: &'a str,
     written: u32,
@@ -157,6 +175,7 @@ fn write_partition(
     fw: &Firmware,
     entry: &FirmwareEntry,
     flash_info: &FlashInfo,
+    partition_sectors: u32,
     opts: &FlashOptions,
     reporter: &Reporter,
 ) -> Result<()> {
@@ -186,6 +205,25 @@ fn write_partition(
             reporter.report(Report::Status(&PartitionSkip { name: &entry.name }));
             return Ok(());
         }
+    }
+
+    // Erase the full partition extent before writing.
+    // Critical for UBI partitions: stale erase blocks beyond the written data
+    // confuse the kernel's UBI driver (mismatched image_seq from prior flashes).
+    if partition_sectors > 0 {
+        let erase_name = entry.name.clone();
+        reporter.report(Report::Progress(&EraseProgress {
+            name: &erase_name,
+            erased: 0,
+            total: partition_sectors,
+        }));
+        dev.erase_lba(entry.flash_offset, partition_sectors)?;
+        reporter.report(Report::Progress(&EraseProgress {
+            name: &erase_name,
+            erased: partition_sectors,
+            total: partition_sectors,
+        }));
+        reporter.report(Report::ProgressDone);
     }
 
     // Write with progress (chunking handled by write_lba)
@@ -249,6 +287,31 @@ fn should_write(entry: &FirmwareEntry) -> bool {
     entry.flash_offset != 0xFFFF_FFFF && entry.data_size != 0 && entry.path != "SELF"
 }
 
+/// Compute partition extents (in sectors) for each firmware entry.
+///
+/// For each writable entry, the extent runs from its flash_offset to the
+/// start of the next writable entry (or to the end of flash for the last one).
+/// Non-writable entries get extent 0.
+fn compute_partition_extents(entries: &[FirmwareEntry], flash_total: u32) -> Vec<u32> {
+    // Collect (index, flash_offset) for writable entries, sorted by offset
+    let mut writable: Vec<(usize, u32)> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| should_write(e))
+        .map(|(i, e)| (i, e.flash_offset))
+        .collect();
+    writable.sort_by_key(|&(_, off)| off);
+
+    let mut extents = vec![0u32; entries.len()];
+    for (pos, &(idx, offset)) in writable.iter().enumerate() {
+        let next_offset = writable
+            .get(pos + 1)
+            .map_or(flash_total, |&(_, off)| off);
+        extents[idx] = next_offset.saturating_sub(offset);
+    }
+    extents
+}
+
 /// Flash a firmware image to a device.
 pub fn upgrade_firmware(
     dev: &Device<Loader>,
@@ -289,6 +352,11 @@ pub fn upgrade_firmware(
         cap: cap_u16,
     }));
 
+    // Build partition extent map: for each writable entry, compute how many
+    // sectors the partition spans (from its offset to the next partition's offset,
+    // or to the end of flash for the last partition).
+    let partition_extent = compute_partition_extents(&fw.entries, flash_info.sector_total);
+
     if opts.dry_run {
         reporter.status("Dry run — the following partitions would be written:");
         for entry in &fw.entries {
@@ -306,22 +374,22 @@ pub fn upgrade_firmware(
     }
 
     // Write "parameter" (or "env") partition first
-    for entry in &fw.entries {
+    for (i, entry) in fw.entries.iter().enumerate() {
         if (entry.name == "parameter" || entry.name == "env") && should_write(entry) {
-            write_partition(dev, fw, entry, &flash_info, opts, reporter)?;
+            write_partition(dev, fw, entry, &flash_info, partition_extent[i], opts, reporter)?;
             break;
         }
     }
 
     // Write all other entries
-    for entry in &fw.entries {
+    for (i, entry) in fw.entries.iter().enumerate() {
         if entry.name == "parameter" || entry.name == "env" {
             continue;
         }
         if !should_write(entry) {
             continue;
         }
-        write_partition(dev, fw, entry, &flash_info, opts, reporter)?;
+        write_partition(dev, fw, entry, &flash_info, partition_extent[i], opts, reporter)?;
     }
 
     dev.reset_device(0x00)?;
@@ -374,5 +442,37 @@ mod tests {
         // SELF path but also skip marker — should still be false
         let e = make_entry("x", "SELF", 0xFFFF_FFFF, 0);
         assert!(!should_write(&e));
+    }
+
+    #[test]
+    fn partition_extents_basic() {
+        let entries = vec![
+            make_entry("env", "env.img", 0x0000, 512),
+            make_entry("boot", "boot.img", 0x0200, 4096),
+            make_entry("rootfs", "rootfs.img", 0x2200, 8192),
+        ];
+        let flash_total = 0x10000;
+        let extents = compute_partition_extents(&entries, flash_total);
+
+        assert_eq!(extents[0], 0x0200); // env: 0x0000..0x0200
+        assert_eq!(extents[1], 0x2000); // boot: 0x0200..0x2200
+        assert_eq!(extents[2], 0x10000 - 0x2200); // rootfs: 0x2200..end
+    }
+
+    #[test]
+    fn partition_extents_skip_non_writable() {
+        let entries = vec![
+            make_entry("self", "SELF", 0x0000, 512),
+            make_entry("boot", "boot.img", 0x0200, 4096),
+            make_entry("empty", "empty.img", 0x1000, 0),
+            make_entry("rootfs", "rootfs.img", 0x2200, 8192),
+        ];
+        let flash_total = 0x10000;
+        let extents = compute_partition_extents(&entries, flash_total);
+
+        assert_eq!(extents[0], 0); // SELF: not writable
+        assert_eq!(extents[1], 0x2000); // boot: 0x0200..0x2200
+        assert_eq!(extents[2], 0); // empty: not writable (size=0)
+        assert_eq!(extents[3], 0x10000 - 0x2200); // rootfs: 0x2200..end
     }
 }

@@ -6,48 +6,54 @@ use crate::devices::DeviceProfile;
 use std::fs;
 use std::path::Path;
 
-/// Generate env.txt content from device profile
+/// Format a byte size as the most human-readable MTD size string.
+/// Uses M for exact megabytes, K otherwise.
+fn format_mtd_size(bytes: u32) -> String {
+    if bytes % (1024 * 1024) == 0 {
+        format!("{}M", bytes / (1024 * 1024))
+    } else {
+        format!("{}K", bytes / 1024)
+    }
+}
+
+/// Generate env.txt content from device profile.
+///
+/// Format matches reference Luckfox sysupgrade firmware:
+/// - mtdparts with sequential layout (only idblock gets explicit @offset)
+/// - sys_bootargs with leading space (U-Boot prepends its own args)
+/// - No bootdelay/baudrate (U-Boot uses compiled-in defaults)
 pub fn generate_env_txt(profile: &DeviceProfile, extra_vars: &[(String, String)]) -> String {
     let mut lines = Vec::new();
-
-    // Boot delay
-    lines.push("bootdelay=0".to_string());
-    lines.push("baudrate=1500000".to_string());
 
     // Partition table
     match profile.boot_medium {
         crate::devices::BootMedium::SpiNand => {
-            // Build mtdparts string
-            let mut parts = Vec::new();
-            for p in profile.partitions {
-                let size = profile
-                    .partitions
-                    .iter()
-                    .find(|n| n.sector_offset > p.sector_offset && n.sector_offset > 0)
-                    .map_or_else(
-                        || match profile.soc {
-                            crate::devices::SocType::RV1103 => {
-                                // 128 MB - current offset
-                                (128 * 1024 * 1024) - (p.sector_offset * 512)
-                            }
-                            crate::devices::SocType::RV1106 => {
-                                // 256 MB - current offset
-                                (256 * 1024 * 1024) - (p.sector_offset * 512)
-                            }
-                        },
-                        |next| (next.sector_offset - p.sector_offset) * 512,
-                    );
+            // Build mtdparts string matching reference format.
+            // Partitions are listed sequentially; only idblock gets an explicit
+            // @offset (matching the reference firmware).  The last partition
+            // (rootfs) reserves 1 MB at the end for the SPI-NAND bad-block table.
+            let flash_bytes = u32::from(profile.flash_mb.unwrap_or(256)) * 1024 * 1024;
+            let reserve = 1024 * 1024; // 1 MB reserved at end for BBT
 
-                let size_kb = size / 1024;
-                if p.sector_offset > 0 {
-                    parts.push(format!(
-                        "{}K@{}K({})",
-                        size_kb,
-                        (p.sector_offset * 512) / 1024,
-                        p.name
-                    ));
+            let mut parts = Vec::new();
+            for (i, p) in profile.partitions.iter().enumerate() {
+                let next_offset = profile.partitions.get(i + 1).map(|n| n.sector_offset);
+                let size_bytes = next_offset.map_or_else(
+                    || flash_bytes - reserve - (p.sector_offset * 512),
+                    |next| (next - p.sector_offset) * 512,
+                );
+
+                let size_str = format_mtd_size(size_bytes);
+                if i == 0 {
+                    // First partition: no @offset
+                    parts.push(format!("{size_str}({})", p.name));
+                } else if p.name == "idblock" {
+                    // idblock: explicit @offset (matches reference)
+                    let off_str = format_mtd_size(p.sector_offset * 512);
+                    parts.push(format!("{size_str}@{off_str}({})", p.name));
                 } else {
-                    parts.push(format!("{}K({})", size_kb, p.name));
+                    // Sequential partitions: no @offset needed
+                    parts.push(format!("{size_str}({})", p.name));
                 }
             }
             lines.push(format!("mtdparts=spi-nand0:{}", parts.join(",")));
@@ -79,11 +85,9 @@ pub fn generate_env_txt(profile: &DeviceProfile, extra_vars: &[(String, String)]
         }
     }
 
-    // System boot arguments
-    let mut bootargs = Vec::new();
-    bootargs.push("console=ttyFIQ0,1500000".to_string());
-
-    // Find rootfs partition index in the layout (default to 7 if not found)
+    // System boot arguments — matches reference format.
+    // SPI-NAND: leading space (U-Boot prepends console= etc.), no console= in sys_bootargs.
+    // SD card: includes console= since U-Boot may not add it.
     let rootfs_index = profile
         .partitions
         .iter()
@@ -92,20 +96,36 @@ pub fn generate_env_txt(profile: &DeviceProfile, extra_vars: &[(String, String)]
 
     match profile.boot_medium {
         crate::devices::BootMedium::SpiNand => {
-            bootargs.push("root=ubi0:rootfs".to_string());
-            bootargs.push("rootfstype=ubifs".to_string());
-            bootargs.push(format!("ubi.mtd={rootfs_index}"));
+            lines.push(format!(
+                "sys_bootargs= ubi.mtd={rootfs_index} root=ubi0:rootfs rootfstype=ubifs rk_dma_heap_cma={}M",
+                profile.cma_mb
+            ));
         }
         crate::devices::BootMedium::SdCard => {
-            bootargs.push(format!("root=/dev/mmcblk1p{rootfs_index}"));
-            bootargs.push("rootfstype=ext4".to_string());
-            bootargs.push("rootwait".to_string());
+            lines.push(format!(
+                "sys_bootargs= root=/dev/mmcblk1p{rootfs_index} rootfstype=ext4 rootwait rk_dma_heap_cma={}M",
+                profile.cma_mb
+            ));
         }
     }
 
-    bootargs.push(format!("rk_dma_heap_cma={}M", profile.cma_mb));
+    // Boot command — when the env partition has a valid CRC, U-Boot uses it
+    // INSTEAD of the built-in defaults (including CONFIG_BOOTCOMMAND). Without
+    // bootcmd, U-Boot sits at its prompt and never launches the kernel.
+    lines.push("bootcmd=boot_fit".to_string());
 
-    lines.push(format!("sys_bootargs={}", bootargs.join(" ")));
+    // Memory layout addresses — required by Rockchip U-Boot's FIT loader
+    // (fit_image_fixup_alloc resolves placeholder addresses from these env vars).
+    match profile.soc {
+        crate::devices::SocType::RV1106 | crate::devices::SocType::RV1103 => {
+            lines.push("fdt_addr_r=0x00c00000".to_string());
+            lines.push("kernel_addr_r=0x00008000".to_string());
+            lines.push("kernel_addr_c=0x00808000".to_string());
+            lines.push("ramdisk_addr_r=0x000e00000".to_string());
+            lines.push("scriptaddr=0x00b00000".to_string());
+            lines.push("pxefile_addr_r=0x00c00000".to_string());
+        }
+    }
 
     // Add extra variables
     for (key, value) in extra_vars {
@@ -186,12 +206,25 @@ mod tests {
         let dev = devices::get_device("pico-pro-max").expect("unwrap");
         let env = generate_env_txt(dev, &[]);
 
-        assert!(env.contains("bootdelay=0"));
-        assert!(env.contains("mtdparts=spi-nand0:"));
-        assert!(env.contains("root=ubi0:rootfs"));
-        assert!(env.contains("rootfstype=ubifs"));
-        assert!(env.contains("ubi.mtd=7"));
-        assert!(env.contains("rk_dma_heap_cma=66M"));
+        // Must match reference firmware format exactly
+        assert!(
+            env.contains("mtdparts=spi-nand0:256K(env),256K@256K(idblock),512K(uboot),4M(boot),30M(oem),10M(userdata),210M(rootfs)"),
+            "mtdparts mismatch: {env}"
+        );
+        assert!(
+            env.contains(
+                "sys_bootargs= ubi.mtd=6 root=ubi0:rootfs rootfstype=ubifs rk_dma_heap_cma=1M"
+            ),
+            "sys_bootargs mismatch: {env}"
+        );
+        // No bootdelay or baudrate (U-Boot uses compiled-in defaults)
+        assert!(!env.contains("bootdelay"));
+        assert!(!env.contains("baudrate"));
+        // Boot command (replaces CONFIG_BOOTCOMMAND when env CRC is valid)
+        assert!(env.contains("bootcmd=boot_fit"));
+        // Memory layout addresses for FIT placeholder resolution
+        assert!(env.contains("fdt_addr_r=0x00c00000"));
+        assert!(env.contains("kernel_addr_r=0x00008000"));
     }
 
     #[test]
@@ -200,7 +233,9 @@ mod tests {
         let env = generate_env_txt(dev, &[]);
 
         assert!(env.contains("mtdparts=spi-nand0:"));
-        assert!(env.contains("rk_dma_heap_cma=24M"));
+        assert!(env.contains("rk_dma_heap_cma=1M"));
+        // Last partition reserves 1M for BBT
+        assert!(env.contains("(rootfs)"));
     }
 
     #[test]

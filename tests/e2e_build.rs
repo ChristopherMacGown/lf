@@ -47,8 +47,8 @@ mod build_pipeline {
         let r = lf_in_dir(&["init", "test-fw"], dir.path());
         r.succeeds().stdout_contains("pico-pro-max");
 
-        let content = std::fs::read_to_string(dir.path().join("test-fw/lf.toml"))
-            .expect("read lf.toml");
+        let content =
+            std::fs::read_to_string(dir.path().join("test-fw/lf.toml")).expect("read lf.toml");
         assert!(
             content.contains("pico-pro-max"),
             "Default profile should be pico-pro-max"

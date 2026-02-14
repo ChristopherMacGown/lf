@@ -56,6 +56,14 @@ fn generate_alpine_dockerfile(
         dockerfile.push_str("\n# Copy overlay files\nCOPY overlay/ /\n");
     }
 
+    // Set root password (install shadow temporarily for passwd command)
+    dockerfile.push_str(
+        "\n# Set root password\n\
+         RUN apk add --no-cache shadow \\\n\
+         \x20   && echo -e 'luckfox\\nluckfox' | passwd root \\\n\
+         \x20   && apk del -r shadow\n",
+    );
+
     // Copy and run setup scripts
     for (i, script) in scripts.iter().enumerate() {
         let Some(script_name) = script.file_name() else {
@@ -76,7 +84,7 @@ fn generate_alpine_dockerfile(
         dockerfile.push_str(
             "\n# Configure OpenRC (best-effort: available services vary by Alpine version)\n\
                  RUN for svc in \\\n\
-                       devfs:sysinit dmesg:sysinit mdev:sysinit \\\n\
+                       devfs:sysinit procfs:sysinit sysfs:sysinit dmesg:sysinit mdev:sysinit \\\n\
                        bootmisc:boot hostname:boot sysctl:boot syslog:boot \\\n\
                        mount-ro:shutdown killprocs:shutdown savecache:shutdown; do \\\n\
                        rc-update add \"${svc%%:*}\" \"${svc##*:}\" 2>/dev/null || true; \\\n\
@@ -89,12 +97,14 @@ fn generate_alpine_dockerfile(
         "\n# Clean up\n\
          RUN rm -rf /var/cache/apk/* /tmp/* /var/tmp/*\n\n\
          # Create rootfs tarball\n\
+         # Exclude contents of virtual FS mount points but keep the empty directories\n\
+         # (kernel needs /dev, /proc, /sys, /run to mount devtmpfs, procfs, etc.)\n\
          RUN cd / && tar czf /rootfs.tar.gz \\\n\
              --exclude=rootfs.tar.gz \\\n\
-             --exclude=proc \\\n\
-             --exclude=sys \\\n\
-             --exclude=dev \\\n\
-             --exclude=run \\\n\
+             --exclude=proc/* \\\n\
+             --exclude=sys/* \\\n\
+             --exclude=dev/* \\\n\
+             --exclude=run/* \\\n\
              .\n",
     );
 
@@ -175,12 +185,14 @@ fn generate_ubuntu_dockerfile(
         "\n# Clean up\n\
          RUN rm -rf /var/cache/apt/* /var/lib/apt/lists/* /tmp/* /var/tmp/*\n\n\
          # Create rootfs tarball\n\
+         # Exclude contents of virtual FS mount points but keep the empty directories\n\
+         # (kernel needs /dev, /proc, /sys, /run to mount devtmpfs, procfs, etc.)\n\
          RUN cd / && tar czf /rootfs.tar.gz \\\n\
              --exclude=rootfs.tar.gz \\\n\
-             --exclude=proc \\\n\
-             --exclude=sys \\\n\
-             --exclude=dev \\\n\
-             --exclude=run \\\n\
+             --exclude=proc/* \\\n\
+             --exclude=sys/* \\\n\
+             --exclude=dev/* \\\n\
+             --exclude=run/* \\\n\
              .\n",
     );
 

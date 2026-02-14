@@ -139,19 +139,32 @@ pub fn build_uboot(
         ));
     }
 
-    Ok(UBootOutput { uboot_img })
+    // make.sh --spl produces an idblock.img using the compiled SPL
+    let idblock_img = output_dir.join("idblock.img");
+    let idblock_img = if idblock_img.exists() {
+        Some(idblock_img)
+    } else {
+        None
+    };
+
+    Ok(UBootOutput {
+        uboot_img,
+        idblock_img,
+    })
 }
 
 /// Paths to the U-Boot build outputs.
 pub struct UBootOutput {
     pub uboot_img: PathBuf,
+    /// Idblock built with the compiled SPL (via `make.sh --spl`).
+    pub idblock_img: Option<PathBuf>,
 }
 
 /// Find the cross-compile prefix inside the toolchain directory.
 ///
 /// Looks for `bin/<triple>-gcc` and returns the `<triple>-` prefix
 /// suitable for passing as `CROSS_COMPILE`.
-fn find_cross_compile(toolchain: &Path) -> Result<String> {
+pub fn find_cross_compile(toolchain: &Path) -> Result<String> {
     let bin_dir = toolchain.join("bin");
     if !bin_dir.exists() {
         return Err(Error::Build(format!(
@@ -365,6 +378,13 @@ fn generate_build_script(profile: &DeviceProfile, cross_compile: &str) -> String
 
     // Copy uboot.img to output (always produced by pack_images)
     script.push_str("cp uboot.img /output/\n");
+
+    // Build the idblock using the compiled SPL (not the rkbin "tiny boot" blob).
+    // make.sh --spl triggers pack_spl_loader_image(), which runs scripts/spl.sh
+    // with the just-compiled spl/u-boot-spl.bin to produce an idblock.img in the
+    // RKNS new IDB format that the SoC ROM expects.
+    let _ = writeln!(script, "./make.sh --spl CROSS_COMPILE={cross_compile}");
+    script.push_str("if [ -f *idblock*.img ]; then cp *idblock*.img /output/idblock.img; fi\n");
 
     script
 }

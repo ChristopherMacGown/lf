@@ -126,6 +126,12 @@ pub fn extract_tarball(tarball: &Path, dest_dir: &Path) -> Result<()> {
         return Err(Error::Build(format!("tar extraction failed: {stderr}")));
     }
 
+    // Ensure virtual FS mount points exist (kernel needs these to mount
+    // devtmpfs, procfs, sysfs, etc. — older tarballs may exclude them entirely)
+    for dir in ["dev", "proc", "sys", "run"] {
+        let _ = fs::create_dir_all(dest_dir.join(dir));
+    }
+
     Ok(())
 }
 
@@ -162,6 +168,7 @@ fn build_rootfs_img_docker(
          apt-get install -y -qq mtd-utils >/dev/null 2>&1 && \
          mkdir -p /work/rootfs && \
          tar xzf /work/input.tar.gz -C /work/rootfs && \
+         mkdir -p /work/rootfs/dev /work/rootfs/proc /work/rootfs/sys /work/rootfs/run && \
          mkfs.ubifs -x lzo \
            -e {NAND_LEB_SIZE} -m {NAND_PAGE_SIZE} -c {max_leb} \
            -d /work/rootfs -F -o /work/rootfs.ubifs && \

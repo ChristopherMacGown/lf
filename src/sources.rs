@@ -37,9 +37,7 @@ pub fn check_sources(sources: &Sources) -> Vec<MissingSource> {
         missing.push(MissingSource {
             name: "toolchain",
             path: tc.clone(),
-            fetch_hint: format!(
-                "Sparse-checkout from {LUCKFOX_REPO} (see `lf sources fetch`)"
-            ),
+            fetch_hint: format!("Sparse-checkout from {LUCKFOX_REPO} (see `lf sources fetch`)"),
         });
     }
 
@@ -49,9 +47,17 @@ pub fn check_sources(sources: &Sources) -> Vec<MissingSource> {
         missing.push(MissingSource {
             name: "uboot",
             path: ub.clone(),
-            fetch_hint: format!(
-                "Sparse-checkout from {LUCKFOX_REPO} (see `lf sources fetch`)"
-            ),
+            fetch_hint: format!("Sparse-checkout from {LUCKFOX_REPO} (see `lf sources fetch`)"),
+        });
+    }
+
+    if let Some(ref k) = sources.kernel
+        && !k.exists()
+    {
+        missing.push(MissingSource {
+            name: "kernel",
+            path: k.clone(),
+            fetch_hint: format!("Sparse-checkout from {LUCKFOX_REPO} (see `lf sources fetch`)"),
         });
     }
 
@@ -94,11 +100,7 @@ pub fn fetch_rkbin(dest: &Path, reporter: &Reporter) -> Result<()> {
 ///
 /// Both toolchain and U-Boot source live in the luckfox-pico repo, so we
 /// clone it once and add sparse-checkout paths incrementally.
-fn ensure_luckfox_sdk(
-    clone_dir: &Path,
-    sparse_paths: &[&str],
-    reporter: &Reporter,
-) -> Result<()> {
+fn ensure_luckfox_sdk(clone_dir: &Path, sparse_paths: &[&str], reporter: &Reporter) -> Result<()> {
     if clone_dir.join(".git").exists() {
         reporter.verbose(&format!(
             "Luckfox SDK repo exists at {}",
@@ -179,12 +181,24 @@ fn fetch_sdk_sources(sources: &Sources, reporter: &Reporter) -> Result<()> {
         dest_checks.push(("uboot", ub));
     }
 
+    if let Some(ref k) = sources.kernel
+        && !k.exists()
+    {
+        sparse_paths.push("sysdrv/source/kernel");
+        dest_checks.push(("kernel", k));
+    }
+
     if sparse_paths.is_empty() {
         return Ok(());
     }
 
     // Find the clone root from the first configured SDK path
-    let Some(first_sdk_path) = sources.toolchain.as_deref().or(sources.uboot.as_deref()) else {
+    let Some(first_sdk_path) = sources
+        .toolchain
+        .as_deref()
+        .or(sources.uboot.as_deref())
+        .or(sources.kernel.as_deref())
+    else {
         return Ok(()); // No SDK paths configured — nothing to fetch
     };
 
@@ -260,6 +274,13 @@ pub fn list_sources(sources: &Sources, reporter: &Reporter) {
     } else {
         reporter.status("  uboot:     (not configured)");
     }
+
+    if let Some(ref k) = sources.kernel {
+        let k_status = if k.exists() { "found" } else { "MISSING" };
+        reporter.status(&format!("  kernel:    {} [{k_status}]", k.display()));
+    } else {
+        reporter.status("  kernel:    (not configured)");
+    }
 }
 
 /// Walk up from `dest` to find the git clone root directory.
@@ -297,7 +318,9 @@ mod tests {
 
     #[test]
     fn find_clone_root_luckfox_sdk() {
-        let path = PathBuf::from("/home/user/.cache/lf/luckfox-sdk/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf");
+        let path = PathBuf::from(
+            "/home/user/.cache/lf/luckfox-sdk/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf",
+        );
         let root = find_clone_root(&path);
         assert_eq!(
             root.expect("should find root"),
@@ -331,6 +354,7 @@ mod tests {
             rkbin: PathBuf::from("/nonexistent/rkbin"),
             toolchain: Some(PathBuf::from("/nonexistent/toolchain")),
             uboot: Some(PathBuf::from("/nonexistent/uboot")),
+            kernel: None,
         };
         let missing = check_sources(&sources);
         assert_eq!(missing.len(), 3);
@@ -345,6 +369,7 @@ mod tests {
             rkbin: PathBuf::from("/nonexistent/rkbin"),
             toolchain: None,
             uboot: None,
+            kernel: None,
         };
         let missing = check_sources(&sources);
         assert_eq!(missing.len(), 1);

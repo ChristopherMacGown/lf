@@ -29,7 +29,7 @@ pub struct DeviceProfile {
     pub flash_mb: Option<u32>, // None for SD Card (variable)
     pub dts: &'static str,
     pub partitions: &'static [PartitionLayout],
-    pub cma_mb: u32, // CMA heap size (1 for headless, 24 for RV1103 camera, 66 for RV1106 ISP)
+    pub cma_mb: u32, // rk_dma_heap_cma bootarg (reference firmware uses 1M for all)
 
     // U-Boot build config
     pub uboot_defconfig: &'static str,
@@ -43,6 +43,7 @@ pub struct DeviceProfile {
 }
 
 // RV1106 SPI-NAND partition layout (256 MB flash)
+// Matches reference: 256K(env),256K@256K(idblock),512K(uboot),4M(boot),30M(oem),10M(userdata),210M(rootfs)
 const RV1106_NAND_PARTITIONS: &[PartitionLayout] = &[
     PartitionLayout {
         name: "env",
@@ -50,35 +51,32 @@ const RV1106_NAND_PARTITIONS: &[PartitionLayout] = &[
     },
     PartitionLayout {
         name: "idblock",
-        sector_offset: 0x00_000_200,
+        sector_offset: 0x00_000_200, // 256K
     },
     PartitionLayout {
         name: "uboot",
-        sector_offset: 0x00_000_400,
-    },
-    PartitionLayout {
-        name: "vnvm",
-        sector_offset: 0x00_000_800,
+        sector_offset: 0x00_000_400, // 512K
     },
     PartitionLayout {
         name: "boot",
-        sector_offset: 0x00_000C00,
+        sector_offset: 0x00_000_800, // 1024K
     },
     PartitionLayout {
         name: "oem",
-        sector_offset: 0x00_002C00,
+        sector_offset: 0x00_002_800, // 5120K
     },
     PartitionLayout {
         name: "userdata",
-        sector_offset: 0x00_011C00,
+        sector_offset: 0x00_011_800, // 35840K
     },
     PartitionLayout {
         name: "rootfs",
-        sector_offset: 0x00_016C00,
+        sector_offset: 0x00_016_800, // 46080K
     },
 ];
 
 // RV1103 SPI-NAND partition layout (128 MB flash)
+// Same structure as RV1106 but smaller rootfs (128 MB total flash)
 const RV1103_NAND_PARTITIONS: &[PartitionLayout] = &[
     PartitionLayout {
         name: "env",
@@ -86,31 +84,27 @@ const RV1103_NAND_PARTITIONS: &[PartitionLayout] = &[
     },
     PartitionLayout {
         name: "idblock",
-        sector_offset: 0x00_000_200,
+        sector_offset: 0x00_000_200, // 256K
     },
     PartitionLayout {
         name: "uboot",
-        sector_offset: 0x00_000_400,
-    },
-    PartitionLayout {
-        name: "vnvm",
-        sector_offset: 0x00_000_800,
+        sector_offset: 0x00_000_400, // 512K
     },
     PartitionLayout {
         name: "boot",
-        sector_offset: 0x00_000C00,
+        sector_offset: 0x00_000_800, // 1024K
     },
     PartitionLayout {
         name: "oem",
-        sector_offset: 0x00_002C00,
+        sector_offset: 0x00_002_800, // 5120K
     },
     PartitionLayout {
         name: "userdata",
-        sector_offset: 0x00_011C00,
+        sector_offset: 0x00_011_800, // 35840K
     },
     PartitionLayout {
         name: "rootfs",
-        sector_offset: 0x00_014C00,
+        sector_offset: 0x00_014_800, // 41984K
     },
 ];
 
@@ -172,7 +166,7 @@ pub const DEVICES: &[DeviceProfile] = &[
         flash_mb: Some(128),
         dts: "rv1103g-luckfox-pico-mini.dts",
         partitions: RV1103_NAND_PARTITIONS,
-        cma_mb: 24,
+        cma_mb: 1,
         uboot_defconfig: "rv1103b_defconfig",
         uboot_medium_fragment: "rk-sfc.config",
         ddr_blob: "bin/rv11/rv1103b_ddr_924MHz_v1.05.bin",
@@ -188,7 +182,7 @@ pub const DEVICES: &[DeviceProfile] = &[
         flash_mb: Some(128),
         dts: "rv1103g-luckfox-pico-mini.dts",
         partitions: RV1103_NAND_PARTITIONS,
-        cma_mb: 24,
+        cma_mb: 1,
         uboot_defconfig: "rv1103b_defconfig",
         uboot_medium_fragment: "rk-sfc.config",
         ddr_blob: "bin/rv11/rv1103b_ddr_924MHz_v1.05.bin",
@@ -204,7 +198,7 @@ pub const DEVICES: &[DeviceProfile] = &[
         flash_mb: Some(128),
         dts: "rv1103g-luckfox-pico-plus.dts",
         partitions: RV1103_NAND_PARTITIONS,
-        cma_mb: 24,
+        cma_mb: 1,
         uboot_defconfig: "rv1103b_defconfig",
         uboot_medium_fragment: "rk-sfc.config",
         ddr_blob: "bin/rv11/rv1103b_ddr_924MHz_v1.05.bin",
@@ -253,7 +247,7 @@ pub const DEVICES: &[DeviceProfile] = &[
         flash_mb: Some(256),
         dts: "rv1106g-luckfox-pico-pro-max.dts",
         partitions: RV1106_NAND_PARTITIONS,
-        cma_mb: 66,
+        cma_mb: 1,
         uboot_defconfig: "rv1106_defconfig",
         uboot_medium_fragment: "rk-sfc.config",
         ddr_blob: "bin/rv11/rv1106_ddr_924MHz_tb_v1.15.bin",
@@ -269,7 +263,7 @@ pub const DEVICES: &[DeviceProfile] = &[
         flash_mb: Some(256),
         dts: "rv1106g-luckfox-pico-ultra.dts",
         partitions: RV1106_NAND_PARTITIONS,
-        cma_mb: 66,
+        cma_mb: 1,
         uboot_defconfig: "rv1106_defconfig",
         uboot_medium_fragment: "rk-sfc.config",
         ddr_blob: "bin/rv11/rv1106_ddr_924MHz_tb_v1.15.bin",
@@ -285,7 +279,7 @@ pub const DEVICES: &[DeviceProfile] = &[
         flash_mb: Some(256),
         dts: "rv1106g-luckfox-pico-ultra-w.dts",
         partitions: RV1106_NAND_PARTITIONS,
-        cma_mb: 66,
+        cma_mb: 1,
         uboot_defconfig: "rv1106_defconfig",
         uboot_medium_fragment: "rk-sfc.config",
         ddr_blob: "bin/rv11/rv1106_ddr_924MHz_tb_v1.15.bin",
@@ -380,8 +374,8 @@ mod tests {
         assert_eq!(dev.flash_mb, Some(256));
 
         let pmap = partition_map(dev);
-        assert_eq!(pmap.get("rootfs"), Some(&0x00_016C00));
-        assert_eq!(pmap.get("boot"), Some(&0x00_000C00));
+        assert_eq!(pmap.get("rootfs"), Some(&0x00_016_800));
+        assert_eq!(pmap.get("boot"), Some(&0x00_000_800));
     }
 
     #[test]
@@ -392,7 +386,7 @@ mod tests {
         assert_eq!(dev.flash_mb, Some(128));
 
         let pmap = partition_map(dev);
-        assert_eq!(pmap.get("rootfs"), Some(&0x00_014C00));
+        assert_eq!(pmap.get("rootfs"), Some(&0x00_014_800));
     }
 
     #[test]

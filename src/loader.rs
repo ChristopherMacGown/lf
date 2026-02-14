@@ -748,14 +748,32 @@ const IDB_HEADER_SECTORS: u16 = 4;
 /// - Sector 3: SHA-256 of sectors 0–2
 /// - Sector 4+: DDR blob data (2048-byte aligned)
 /// - After DDR: SPL blob data (2048-byte aligned)
-pub fn build_idblock(profile: &DeviceProfile, rkbin_base: &Path) -> Result<Vec<u8>> {
+///
+/// If `spl_override` is provided, it is used instead of the rkbin pre-built SPL blob.
+/// The U-Boot build compiles an SPL (`spl/u-boot-spl.bin`) that should be preferred
+/// over the rkbin "tiny boot" blob — the compiled SPL has full hardware support.
+pub fn build_idblock(
+    profile: &DeviceProfile,
+    rkbin_base: &Path,
+    spl_override: Option<&Path>,
+) -> Result<Vec<u8>> {
     let ddr_path = rkbin_base.join(profile.ddr_blob);
-    let spl_path = rkbin_base.join(profile.spl_blob);
+    let spl_path = spl_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| rkbin_base.join(profile.spl_blob));
 
-    let ddr_data = fs::read(&ddr_path)
-        .map_err(|e| Error::Build(format!("Failed to read DDR blob {}: {e}", ddr_path.display())))?;
-    let spl_data = fs::read(&spl_path)
-        .map_err(|e| Error::Build(format!("Failed to read SPL blob {}: {e}", spl_path.display())))?;
+    let ddr_data = fs::read(&ddr_path).map_err(|e| {
+        Error::Build(format!(
+            "Failed to read DDR blob {}: {e}",
+            ddr_path.display()
+        ))
+    })?;
+    let spl_data = fs::read(&spl_path).map_err(|e| {
+        Error::Build(format!(
+            "Failed to read SPL blob {}: {e}",
+            spl_path.display()
+        ))
+    })?;
 
     // Align each blob to 2048 bytes (4 sectors)
     let ddr_aligned = align_up(ddr_data.len(), DATA_ALIGNMENT);
@@ -778,8 +796,10 @@ pub fn build_idblock(profile: &DeviceProfile, rkbin_base: &Path) -> Result<Vec<u
     buf[spl_byte_offset..spl_byte_offset + spl_data.len()].copy_from_slice(&spl_data);
 
     // Compute SHA-256 of each data region (including zero padding)
-    let ddr_hash: [u8; 32] = Sha256::digest(&buf[ddr_byte_offset..ddr_byte_offset + ddr_aligned]).into();
-    let spl_hash: [u8; 32] = Sha256::digest(&buf[spl_byte_offset..spl_byte_offset + spl_aligned]).into();
+    let ddr_hash: [u8; 32] =
+        Sha256::digest(&buf[ddr_byte_offset..ddr_byte_offset + ddr_aligned]).into();
+    let spl_hash: [u8; 32] =
+        Sha256::digest(&buf[spl_byte_offset..spl_byte_offset + spl_aligned]).into();
 
     // ── Sector 0: RKNS header ──
     buf[0..4].copy_from_slice(b"RKNS");
@@ -885,12 +905,15 @@ mod tests {
 
         let rkbin = Path::new(env!("HOME")).join(".cache/lf/rkbin");
         if !rkbin.exists() {
-            eprintln!("Skipping build_idblock_format: rkbin not found at {}", rkbin.display());
+            eprintln!(
+                "Skipping build_idblock_format: rkbin not found at {}",
+                rkbin.display()
+            );
             return;
         }
 
         let profile = devices::get_device("pico-pro-max").expect("device exists");
-        let idblock = build_idblock(profile, &rkbin).expect("build idblock");
+        let idblock = build_idblock(profile, &rkbin, None).expect("build idblock");
 
         // Check RKNS magic
         assert_eq!(&idblock[0..4], b"RKNS");
@@ -902,13 +925,15 @@ mod tests {
         // Entry 1: DDR at sector 4
         let e1_offset = u16::from_le_bytes([idblock[0x78], idblock[0x79]]);
         assert_eq!(e1_offset, 4);
-        let e1_index = u32::from_le_bytes(idblock[0x78 + 12..0x78 + 16].try_into().expect("4 bytes"));
+        let e1_index =
+            u32::from_le_bytes(idblock[0x78 + 12..0x78 + 16].try_into().expect("4 bytes"));
         assert_eq!(e1_index, 1);
 
         // Entry 2: SPL after DDR
         let e2_offset = u16::from_le_bytes([idblock[0xD0], idblock[0xD1]]);
         assert!(e2_offset > 4, "SPL should follow DDR");
-        let e2_index = u32::from_le_bytes(idblock[0xD0 + 12..0xD0 + 16].try_into().expect("4 bytes"));
+        let e2_index =
+            u32::from_le_bytes(idblock[0xD0 + 12..0xD0 + 16].try_into().expect("4 bytes"));
         assert_eq!(e2_index, 2);
 
         // Verify sector 3 hash = SHA-256(sectors 0-2)
@@ -918,13 +943,15 @@ mod tests {
         // Verify entry 1 hash = SHA-256(DDR data region)
         let e1_size = u16::from_le_bytes([idblock[0x7A], idblock[0x7B]]) as usize * 512;
         let ddr_start = e1_offset as usize * 512;
-        let expected_e1_hash: [u8; 32] = Sha256::digest(&idblock[ddr_start..ddr_start + e1_size]).into();
+        let expected_e1_hash: [u8; 32] =
+            Sha256::digest(&idblock[ddr_start..ddr_start + e1_size]).into();
         assert_eq!(&idblock[0x90..0xB0], &expected_e1_hash);
 
         // Verify entry 2 hash
         let e2_size = u16::from_le_bytes([idblock[0xD2], idblock[0xD3]]) as usize * 512;
         let spl_start = e2_offset as usize * 512;
-        let expected_e2_hash: [u8; 32] = Sha256::digest(&idblock[spl_start..spl_start + e2_size]).into();
+        let expected_e2_hash: [u8; 32] =
+            Sha256::digest(&idblock[spl_start..spl_start + e2_size]).into();
         assert_eq!(&idblock[0xE8..0x108], &expected_e2_hash);
 
         // File size should be reasonable (DDR ~23KB + SPL ~115KB + header 2KB)

@@ -354,7 +354,7 @@ mod tests {
             "/mnt/toolchain/bin/arm-rockchip830-linux-uclibcgnueabihf-",
         );
         assert!(script.contains(
-            "make luckfox_rv1106_uboot_defconfig rk-sfc.config /build/lf-rockusb.config"
+            "make rv1106_defconfig rk-sfc.config /build/lf-rockusb.config"
         ));
         assert!(script.contains("./make.sh --spl-new"));
         assert!(script.contains("cp uboot.img idblock.img /output/"));

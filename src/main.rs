@@ -344,19 +344,85 @@ fn cmd_build_list_devices(reporter: &Reporter) {
     }
 }
 
-fn cmd_build_loader(rkboot_ini: &str, rkbin_base: &str, output: &str, reporter: &Reporter) {
-    let rkboot_path = Path::new(rkboot_ini);
-    let rkbin_path = Path::new(rkbin_base);
+fn cmd_build_loader(
+    ini_file: Option<&str>,
+    profile_name: Option<&str>,
+    rkbin_base: Option<&str>,
+    output: &str,
+    reporter: &Reporter,
+) {
     let output_path = Path::new(output);
 
-    reporter.status(&format!("Building download.bin from {rkboot_ini}"));
-    reporter.status(&format!("  rkbin base: {rkbin_base}"));
+    // Resolve config + rkbin base from one of three sources
+    #[allow(clippy::option_if_let_else)] // Chained fallback logic is clearer as if-let
+    let (config, resolved_rkbin) = match (ini_file, profile_name) {
+        (Some(ini), _) => {
+            // Mode 1: Explicit .ini file
+            let Some(base) = rkbin_base else {
+                die(&"--rkbin-base is required when using --ini-file", 2);
+            };
+            reporter.status(&format!("Building download.bin from {ini}"));
+            let config = match loader::parse_rkboot(Path::new(ini)) {
+                Ok(cfg) => cfg,
+                Err(e) => die_err(&e),
+            };
+            (config, PathBuf::from(base))
+        }
+        (None, Some(name)) => {
+            // Mode 2: Named device profile (standalone)
+            let Some(base) = rkbin_base else {
+                die(
+                    &"--rkbin-base is required when using --profile without a project",
+                    2,
+                );
+            };
+            let Some(profile) = devices::get_device(name) else {
+                die_unknown_device(name);
+            };
+            reporter.status(&format!("Building download.bin for profile {name}"));
+            (
+                loader::rkboot_config_from_profile(profile),
+                PathBuf::from(base),
+            )
+        }
+        (None, None) => {
+            // Mode 3: Derive from lf.toml project, or error
+            let Some(project_root) = project::find_project_root() else {
+                die(&"No --ini-file, --profile, or lf.toml project found", 2);
+            };
+            let config_path = project_root.join("lf.toml");
+            let proj = match project::load_config(&config_path) {
+                Ok(cfg) => cfg,
+                Err(e) => die_err(&e),
+            };
 
-    let config = match loader::parse_rkboot(rkboot_path) {
-        Ok(cfg) => cfg,
-        Err(e) => die_err(&e),
+            let device_name = proj.project.device.as_deref().unwrap_or_else(|| {
+                if proj.targets.len() == 1 {
+                    proj.targets[0].device.as_str()
+                } else {
+                    die(
+                        &"Multiple targets in lf.toml; use --profile to select a device",
+                        2,
+                    );
+                }
+            });
+
+            let Some(profile) = devices::get_device(device_name) else {
+                die_unknown_device(device_name);
+            };
+
+            let base =
+                rkbin_base.map_or_else(|| project_root.join(&proj.sources.rkbin), PathBuf::from);
+
+            reporter.status(&format!(
+                "Building download.bin for {} (from lf.toml)",
+                profile.name
+            ));
+            (loader::rkboot_config_from_profile(profile), base)
+        }
     };
 
+    reporter.status(&format!("  rkbin base: {}", resolved_rkbin.display()));
     reporter.status(&format!("  Chip: {}", config.chip_name));
     reporter.status(&format!(
         "  Version: {}.{}",
@@ -375,7 +441,7 @@ fn cmd_build_loader(rkboot_ini: &str, rkbin_base: &str, output: &str, reporter: 
         config.loader_entries.len()
     ));
 
-    let download_data = match loader::build_download_bin(&config, rkbin_path) {
+    let download_data = match loader::build_download_bin(&config, &resolved_rkbin) {
         Ok(data) => data,
         Err(e) => die_err(&e),
     };
@@ -1396,17 +1462,21 @@ fn build_cli() -> Command {
                 )
                 .subcommand(
                     Command::new("loader")
-                        .about("Build download.bin from RKBOOT .ini")
+                        .about("Build download.bin (boot loader)")
                         .arg(
-                            Arg::new("rkboot-ini")
-                                .required(true)
-                                .help("Path to RKBOOT .ini file"),
+                            Arg::new("ini-file")
+                                .long("ini-file")
+                                .help("Path to RKBOOT .ini file (overrides project/profile)"),
+                        )
+                        .arg(
+                            Arg::new("profile")
+                                .long("profile")
+                                .help("Device profile name (e.g., pico-pro-max)"),
                         )
                         .arg(
                             Arg::new("rkbin-base")
                                 .long("rkbin-base")
-                                .default_value(".")
-                                .help("Base directory for rkbin"),
+                                .help("Base directory for rkbin (default: from lf.toml or '.')"),
                         )
                         .arg(
                             Arg::new("output")
@@ -1802,14 +1872,17 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
             if let Some(subcmd) = sub.subcommand() {
                 match subcmd {
                     ("loader", sub) => {
-                        let rkboot_ini = sub
-                            .get_one::<String>("rkboot-ini")
-                            .expect("required by clap");
+                        let ini_file = sub
+                            .get_one::<String>("ini-file")
+                            .map(std::string::String::as_str);
+                        let profile = sub
+                            .get_one::<String>("profile")
+                            .map(std::string::String::as_str);
                         let rkbin_base = sub
                             .get_one::<String>("rkbin-base")
-                            .expect("required by clap");
-                        let output = sub.get_one::<String>("output").expect("required by clap");
-                        cmd_build_loader(rkboot_ini, rkbin_base, output, reporter);
+                            .map(std::string::String::as_str);
+                        let output = sub.get_one::<String>("output").expect("has default");
+                        cmd_build_loader(ini_file, profile, rkbin_base, output, reporter);
                     }
                     ("env", sub) => {
                         let device_name =

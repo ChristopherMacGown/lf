@@ -1,5 +1,6 @@
 // Boot loader (LDR/download.bin) building — replaces boot_merger
 
+use crate::devices::{DeviceProfile, SocType};
 use crate::error::{Error, Result};
 
 use std::fs;
@@ -164,6 +165,45 @@ pub fn parse_rkboot(path: &Path) -> Result<RkbootConfig> {
         loader_entries,
         output_path,
     })
+}
+
+/// Build an `RkbootConfig` directly from a device profile (no .ini file needed).
+pub fn rkboot_config_from_profile(profile: &DeviceProfile) -> RkbootConfig {
+    let chip_name = match profile.soc {
+        SocType::RV1103 => "RV1103",
+        SocType::RV1106 => "RV1106",
+    }
+    .to_string();
+
+    let code471_entries = vec![RkbootEntry {
+        path: profile.ddr_blob.to_string(),
+        sleep: 0,
+    }];
+    let code472_entries = vec![RkbootEntry {
+        path: profile.usbplug_blob.to_string(),
+        sleep: 0,
+    }];
+
+    let mut loader_entries = vec![RkbootEntry {
+        path: profile.spl_blob.to_string(),
+        sleep: 0,
+    }];
+    if let Some(hpmcu) = profile.hpmcu_blob {
+        loader_entries.push(RkbootEntry {
+            path: hpmcu.to_string(),
+            sleep: 0,
+        });
+    }
+
+    RkbootConfig {
+        chip_name,
+        version_major: 1,
+        version_minor: 0,
+        code471_entries,
+        code472_entries,
+        loader_entries,
+        output_path: String::new(),
+    }
 }
 
 /// Convert chip name to chip type (4-byte BE, skip first 2 chars)

@@ -35,14 +35,10 @@ pub struct DeviceProfile {
     pub uboot_defconfig: &'static str,
     pub uboot_medium_fragment: &'static str, // "rk-sfc.config" or "rk-emmc.config"
 
-    // Blob references (relative to rkbin base) — used by build pipeline
-    #[allow(dead_code)] // Build pipeline: needed for loader/firmware building (not yet wired up)
+    // Blob references (relative to rkbin base) — used by loader building
     pub ddr_blob: &'static str,
-    #[allow(dead_code)]
     pub usbplug_blob: &'static str,
-    #[allow(dead_code)]
     pub spl_blob: &'static str,
-    #[allow(dead_code)]
     pub hpmcu_blob: Option<&'static str>,
 }
 

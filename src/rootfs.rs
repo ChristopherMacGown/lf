@@ -21,6 +21,11 @@ const fn get_rootfs_max_leb_count(profile: &DeviceProfile) -> u32 {
     }
 }
 
+/// Check if native mkfs.ubifs is available
+fn has_native_ubifs_tools() -> bool {
+    Command::new("mkfs.ubifs").arg("--help").output().is_ok()
+}
+
 /// Build UBIFS image from directory
 pub fn build_ubifs(source_dir: &Path, output_path: &Path, max_leb_count: u32) -> Result<()> {
     let output = Command::new("mkfs.ubifs")
@@ -124,49 +129,108 @@ pub fn extract_tarball(tarball: &Path, dest_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Build complete rootfs.img from tarball or directory
-pub fn build_rootfs_img(source: &Path, output_path: &Path, profile: &DeviceProfile) -> Result<()> {
-    // Check platform
-    #[cfg(target_os = "macos")]
-    {
-        eprintln!("WARNING: UBI/UBIFS tools (mtd-utils) are not available on macOS.");
-        eprintln!("Options:");
-        eprintln!("  1. Use Docker: docker run -it -v $PWD:/work ubuntu:22.04");
-        eprintln!("     Then: apt-get update && apt-get install -y mtd-utils");
-        eprintln!("  2. Use a Linux VM or build server");
-        eprintln!("  3. For SD Card devices, create ext4 images instead (see BUILD_GUIDE.md)");
-        eprintln!();
-    }
-    // Create temp directory (cleaned up automatically via RAII)
-    let temp_dir = TempDir::new()
-        .map_err(|e| Error::Build(format!("Failed to create temp directory: {e}")))?;
-    let extract_dir = temp_dir.path().join("rootfs");
-    let ubifs_path = temp_dir.path().join("rootfs.ubifs");
-
-    // Extract or use source directory
-    let source_dir = if source.extension().and_then(|s| s.to_str()) == Some("gz")
-        || source.extension().and_then(|s| s.to_str()) == Some("tar")
-    {
-        println!("Extracting tarball...");
-        extract_tarball(source, &extract_dir)?;
-        extract_dir
-    } else if source.is_dir() {
-        source.to_path_buf()
-    } else {
-        return Err(Error::Build(format!(
-            "Source must be a directory or .tar.gz file: {}",
-            source.display()
-        )));
-    };
-
-    println!("Building UBIFS image...");
+/// Build UBI rootfs image inside a Docker container.
+/// Used when native mtd-utils aren't available (e.g. macOS).
+fn build_rootfs_img_docker(
+    source: &Path,
+    output_path: &Path,
+    profile: &DeviceProfile,
+) -> Result<()> {
     let max_leb = get_rootfs_max_leb_count(profile);
-    build_ubifs(&source_dir, &ubifs_path, max_leb)?;
 
-    println!("Building UBI container...");
-    build_ubi(&ubifs_path, output_path, "rootfs")?;
+    // Resolve to absolute paths for Docker volume mounts
+    let source_abs = source
+        .canonicalize()
+        .map_err(|e| Error::Build(format!("Failed to resolve source path: {e}")))?;
 
-    // Temp directory cleaned up automatically when TempDir is dropped
+    let output_dir = output_path
+        .parent()
+        .ok_or_else(|| Error::Build("Output path has no parent directory".to_string()))?;
+    fs::create_dir_all(output_dir)
+        .map_err(|e| Error::Build(format!("Failed to create output directory: {e}")))?;
+    let output_dir_abs = output_dir
+        .canonicalize()
+        .map_err(|e| Error::Build(format!("Failed to resolve output directory: {e}")))?;
+    let output_name = output_path
+        .file_name()
+        .ok_or_else(|| Error::Build("Output path has no filename".to_string()))?
+        .to_string_lossy();
+
+    let script = format!(
+        "set -e && \
+         apt-get update -qq >/dev/null && \
+         apt-get install -y -qq mtd-utils >/dev/null 2>&1 && \
+         mkdir -p /work/rootfs && \
+         tar xzf /work/input.tar.gz -C /work/rootfs && \
+         mkfs.ubifs -x lzo \
+           -e {NAND_LEB_SIZE} -m {NAND_PAGE_SIZE} -c {max_leb} \
+           -d /work/rootfs -F -o /work/rootfs.ubifs && \
+         printf '[ubifs]\\nmode=ubi\\nvol_id=0\\nvol_type=dynamic\\n\
+vol_name=rootfs\\nvol_alignment=1\\nvol_flags=autoresize\\n\
+image=/work/rootfs.ubifs\\n' > /work/ubinize.cfg && \
+         ubinize -o /output/{output_name} \
+           -m {NAND_PAGE_SIZE} -p {NAND_ERASE_BLOCK_SIZE} \
+           /work/ubinize.cfg"
+    );
+
+    let output = Command::new("docker")
+        .arg("run")
+        .arg("--rm")
+        .arg("-v")
+        .arg(format!("{}:/work/input.tar.gz:ro", source_abs.display()))
+        .arg("-v")
+        .arg(format!("{}:/output", output_dir_abs.display()))
+        .arg("ubuntu:22.04")
+        .arg("sh")
+        .arg("-c")
+        .arg(&script)
+        .output()
+        .map_err(|e| Error::Build(format!("Failed to run Docker for UBI build: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::Build(format!("Docker UBI build failed: {stderr}")));
+    }
+
+    Ok(())
+}
+
+/// Build complete rootfs.img from tarball or directory.
+/// Uses native mtd-utils if available, otherwise falls back to Docker.
+pub fn build_rootfs_img(source: &Path, output_path: &Path, profile: &DeviceProfile) -> Result<()> {
+    if has_native_ubifs_tools() {
+        // Native path: extract, mkfs.ubifs, ubinize
+        let temp_dir = TempDir::new()
+            .map_err(|e| Error::Build(format!("Failed to create temp directory: {e}")))?;
+        let extract_dir = temp_dir.path().join("rootfs");
+        let ubifs_path = temp_dir.path().join("rootfs.ubifs");
+
+        let source_dir = if source.extension().and_then(|s| s.to_str()) == Some("gz")
+            || source.extension().and_then(|s| s.to_str()) == Some("tar")
+        {
+            println!("Extracting tarball...");
+            extract_tarball(source, &extract_dir)?;
+            extract_dir
+        } else if source.is_dir() {
+            source.to_path_buf()
+        } else {
+            return Err(Error::Build(format!(
+                "Source must be a directory or .tar.gz file: {}",
+                source.display()
+            )));
+        };
+
+        println!("Building UBIFS image...");
+        let max_leb = get_rootfs_max_leb_count(profile);
+        build_ubifs(&source_dir, &ubifs_path, max_leb)?;
+
+        println!("Building UBI container...");
+        build_ubi(&ubifs_path, output_path, "rootfs")?;
+    } else {
+        // Docker fallback
+        println!("mkfs.ubifs not found, using Docker for UBI build...");
+        build_rootfs_img_docker(source, output_path, profile)?;
+    }
 
     Ok(())
 }

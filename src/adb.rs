@@ -361,7 +361,9 @@ impl AdbConn<Connected> {
         const SYNC_DONE: &[u8; 4] = b"DONE";
         const SYNC_OKAY: &[u8; 4] = b"OKAY";
         const SYNC_FAIL: &[u8; 4] = b"FAIL";
-        const SYNC_CHUNK: usize = 64 * 1024; // 64 KB max per DATA chunk
+        // Each DATA frame = 8-byte header + payload, sent as a single WRTE.
+        // Must fit within MAX_PAYLOAD (4096) to avoid crashing adbd.
+        const SYNC_CHUNK: usize = MAX_PAYLOAD as usize - 8;
 
         let (local_id, remote_id) = self.open_stream("sync:")?;
 

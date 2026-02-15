@@ -26,32 +26,48 @@ struct RkVendorReq {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 {
-        eprintln!("Usage: lf-vendor read <id>");
-        eprintln!("       lf-vendor write <id> <hex-string>");
-        std::process::exit(1);
+    if args.len() < 2 {
+        usage();
     }
 
-    let cmd = &args[1];
-    let id: u16 = args[2].parse().unwrap_or_else(|_| {
-        eprintln!("Invalid id: {}", args[2]);
-        std::process::exit(1);
-    });
-
-    match cmd.as_str() {
-        "read" => vendor_read(id),
+    match args[1].as_str() {
+        "read" => {
+            if args.len() < 3 {
+                usage();
+            }
+            let id: u16 = parse_id(&args[2]);
+            vendor_read(id);
+        }
         "write" => {
             if args.len() < 4 {
-                eprintln!("Usage: lf-vendor write <id> <hex-string>");
-                std::process::exit(1);
+                usage();
             }
+            let id: u16 = parse_id(&args[2]);
             vendor_write(id, &args[3]);
         }
+        "reboot" => {
+            let mode = args.get(2).map(String::as_str).unwrap_or("loader");
+            reboot_to_mode(mode);
+        }
         _ => {
-            eprintln!("Unknown command: {cmd}");
-            std::process::exit(1);
+            eprintln!("Unknown command: {}", args[1]);
+            usage();
         }
     }
+}
+
+fn usage() -> ! {
+    eprintln!("Usage: lf-vendor read <id>");
+    eprintln!("       lf-vendor write <id> <hex-string>");
+    eprintln!("       lf-vendor reboot [loader|maskrom]");
+    std::process::exit(1);
+}
+
+fn parse_id(s: &str) -> u16 {
+    s.parse().unwrap_or_else(|_| {
+        eprintln!("Invalid id: {s}");
+        std::process::exit(1);
+    })
 }
 
 fn vendor_read(id: u16) {
@@ -131,4 +147,76 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
         .collect()
+}
+
+// ── Reboot to loader/maskrom ────────────────────────────────────────
+
+/// GRF boot mode register on RV1106 (same for RV1103).
+const GRF_BOOT_MODE_REG: usize = 0xff02_0200;
+
+/// Magic values written to boot mode register before reboot.
+/// U-Boot reads these in `rockchip_get_boot_mode()`.
+const BOOT_BL_DOWNLOAD: u32 = 0x5242_C301; // "loader" — enters rockusb
+const BOOT_BROM_DOWNLOAD: u32 = 0xEF08_A53C; // "maskrom" — enters bootrom
+
+fn reboot_to_mode(mode: &str) {
+    let magic = match mode {
+        "loader" => BOOT_BL_DOWNLOAD,
+        "maskrom" => BOOT_BROM_DOWNLOAD,
+        _ => {
+            eprintln!("Unknown reboot mode: {mode} (use 'loader' or 'maskrom')");
+            std::process::exit(1);
+        }
+    };
+
+    eprintln!("Writing 0x{magic:08x} to boot mode register 0x{GRF_BOOT_MODE_REG:08x}");
+
+    let page_size: usize = 4096;
+    let page_base = GRF_BOOT_MODE_REG & !(page_size - 1);
+    let page_offset = GRF_BOOT_MODE_REG & (page_size - 1);
+
+    unsafe {
+        let fd = libc::open(b"/dev/mem\0".as_ptr().cast(), libc::O_RDWR | libc::O_SYNC);
+        if fd < 0 {
+            eprintln!("Failed to open /dev/mem");
+            std::process::exit(1);
+        }
+
+        let map = libc::mmap(
+            std::ptr::null_mut(),
+            page_size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            page_base as libc::off_t,
+        );
+        if map == libc::MAP_FAILED {
+            eprintln!("mmap failed");
+            libc::close(fd);
+            std::process::exit(1);
+        }
+
+        let reg = map.byte_add(page_offset).cast::<u32>();
+        let before = std::ptr::read_volatile(reg);
+        eprintln!("Register before: 0x{before:08x}");
+
+        std::ptr::write_volatile(reg, magic);
+
+        let after = std::ptr::read_volatile(reg);
+        eprintln!("Register after:  0x{after:08x}");
+
+        libc::munmap(map, page_size);
+        libc::close(fd);
+
+        eprintln!("Rebooting...");
+        libc::sync();
+        // reboot(LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, RESTART2, "loader")
+        libc::syscall(
+            libc::SYS_reboot,
+            0xfee1_dead_u32 as libc::c_long, // LINUX_REBOOT_MAGIC1
+            0x2812_1969_u32 as libc::c_long, // LINUX_REBOOT_MAGIC2
+            0xA1B2_C3D4_u32 as libc::c_long, // LINUX_REBOOT_CMD_RESTART2
+            b"loader\0".as_ptr(),
+        );
+    }
 }

@@ -631,6 +631,33 @@ impl Device<Loader> {
         Ok(())
     }
 
+    /// Erase raw NAND blocks. Opcode 0x0b (ERASE_FORCE).
+    ///
+    /// Unlike `erase_lba` (opcode 0x25), this performs actual NAND block erase
+    /// and is required for SPI-NAND devices. The address is in blocks (not sectors).
+    /// `sectors_per_block` from FlashInfo is used to convert.
+    pub fn erase_blocks(&self, block: u32, count: u32) -> Result<()> {
+        const MAX_ERASE_BLOCKS: u32 = 16;
+        let mut remaining = count;
+        let mut addr = block;
+        while remaining > 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            // Safe: min with MAX_ERASE_BLOCKS (16) which fits in u16
+            let n = std::cmp::min(MAX_ERASE_BLOCKS, remaining) as u16;
+            let tag = gen_cbw_tag();
+            let cbw = build_cbw(tag, 0, FLAG_OUT, 10, 0x0b, 0x00, addr, n);
+            let status = self.execute_nodata(&cbw, tag)?;
+            if status != 0 {
+                return Err(Error::Protocol(format!(
+                    "EraseBlock failed at block {addr}"
+                )));
+            }
+            addr += u32::from(n);
+            remaining -= u32::from(n);
+        }
+        Ok(())
+    }
+
     /// Read from vendor storage. Opcode 0x27.
     /// index = item ID (e.g. 1 for `SN_ID`), `vs_type` = 0 for vendor partition.
     pub fn vs_read(&self, index: u16, vs_type: u16) -> Result<Vec<u8>> {
@@ -963,6 +990,37 @@ pub fn wait_for_loader(
                 return Err(Error::Device(
                     "Device still in maskrom mode after boot upload".to_string(),
                 ));
+            }
+            Err(e) => {
+                reporter.report(Report::ProgressDone);
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// Poll USB bus until any Rockchip device (maskrom or loader) appears.
+/// Used after ADB reboot when the device mode is unknown (SPI-NAND enters
+/// maskrom via bootrom, while eMMC/SD may enter loader directly).
+pub fn wait_for_any_device(
+    path_filter: Option<&str>,
+    timeout_secs: u64,
+    reporter: &Reporter,
+) -> Result<OpenedDevice> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match open_device(path_filter, None) {
+            Ok(dev) => {
+                reporter.report(Report::ProgressDone);
+                return Ok(dev);
+            }
+            Err(_) if std::time::Instant::now() < deadline => {
+                reporter.report(Report::Progress(&crate::reporter::Msg(&format!(
+                    "Waiting for device to appear (attempt {attempt})..."
+                ))));
+                std::thread::sleep(Duration::from_millis(500));
             }
             Err(e) => {
                 reporter.report(Report::ProgressDone);

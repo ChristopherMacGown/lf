@@ -315,12 +315,12 @@ mod tests {
         let fit = build_fit_image(&kernel, &dtb).expect("build FIT");
 
         // fdt_totalsize is bytes 4..8 in big-endian
-        let totalsize =
-            u32::from_be_bytes([fit[4], fit[5], fit[6], fit[7]]) as usize;
+        let totalsize = u32::from_be_bytes([fit[4], fit[5], fit[6], fit[7]]) as usize;
 
         // totalsize must be DATA_ALIGN-aligned (and hence 512-aligned)
         assert_eq!(
-            totalsize % DATA_ALIGN, 0,
+            totalsize % DATA_ALIGN,
+            0,
             "fdt_totalsize {totalsize} not aligned to {DATA_ALIGN}"
         );
 

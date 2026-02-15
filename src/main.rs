@@ -1246,19 +1246,26 @@ fn cmd_device_pull(
     reporter.complete(&format!("Pulled {} bytes to {local_file}", data.len()));
 }
 
-fn cmd_device_shell(path: Option<&str>, serial: Option<&str>) {
+fn cmd_device_shell(path: Option<&str>, serial: Option<&str>, command: Option<&str>) {
     let conn = match adb::AdbConn::open(path, serial) {
         Ok(c) => c,
         Err(e) => die_err(&e),
     };
 
-    // Connect to establish ADB session
     let conn = match conn.connect() {
         Ok(c) => c,
         Err(e) => die_err(&e),
     };
 
-    if let Err(e) = conn.run_shell() {
+    if let Some(cmd) = command {
+        match conn.run_command(cmd) {
+            Ok(output) => {
+                use std::io::Write;
+                let _ = std::io::stdout().write_all(&output);
+            }
+            Err(e) => die_err(&e),
+        }
+    } else if let Err(e) = conn.run_shell() {
         die_err(&e);
     }
 }
@@ -1502,7 +1509,12 @@ fn cmd_flash(
                 "Found running device at path={usb_path}, rebooting to loader..."
             ));
 
-            // Phase 3: ADB reboot to loader
+            // Phase 3: Reboot to loader via lf-vendor helper
+            //
+            // The ADB reboot service doesn't reliably trigger RESTART2 on all
+            // devices (busybox adbd may not support it). Instead, push the
+            // lf-vendor helper which writes the boot mode register directly
+            // via /dev/mem and calls the reboot syscall.
             let conn = match adb::AdbConn::open(Some(&usb_path), None) {
                 Ok(c) => c,
                 Err(e) => die_err(&e),
@@ -1511,14 +1523,37 @@ fn cmd_flash(
                 Ok(c) => c,
                 Err(e) => die_err(&e),
             };
-            // Device reboots mid-command — ignore the error
-            let _ = conn.run_command("reboot loader");
+            adb_reboot_to_loader(&conn);
             drop(conn);
 
-            match usb_protocol::wait_for_loader(Some(&usb_path), 10, reporter) {
-                Ok(d) => {
+            // SPI-NAND devices enter bootrom (maskrom) via U-Boot's rbrom command,
+            // while eMMC/SD devices may enter U-Boot's rockusb (loader) directly.
+            // Wait for whichever mode appears and handle accordingly.
+            match usb_protocol::wait_for_any_device(Some(&usb_path), 15, reporter) {
+                Ok(usb_protocol::OpenedDevice::Loader(d)) => {
                     report_device(&d, reporter);
                     d
+                }
+                Ok(usb_protocol::OpenedDevice::Maskrom(maskrom_dev)) => {
+                    // SPI-NAND path: device entered bootrom, upload boot loader
+                    let Some(boot_data) = fw.boot_data() else {
+                        die(
+                            &"Device rebooted to maskrom but firmware has no boot section",
+                            4,
+                        );
+                    };
+                    reporter.status("Device entered maskrom, uploading boot loader...");
+                    if let Err(e) = maskrom_dev.upload_boot(boot_data, reporter) {
+                        die_err(&e);
+                    }
+                    reporter.status("Boot upload complete, waiting for loader...");
+                    match usb_protocol::wait_for_loader(Some(&usb_path), 10, reporter) {
+                        Ok(d) => {
+                            report_device(&d, reporter);
+                            d
+                        }
+                        Err(e) => die_err(&e),
+                    }
                 }
                 Err(e) => die_err(&e),
             }
@@ -1742,6 +1777,30 @@ fn adb_vendor_write(conn: &adb::AdbConn<adb::Connected>, id: u16, value: &str) {
     println!("Serial written: {value}");
 }
 
+/// Reboot a running device to loader mode via the lf-vendor helper.
+///
+/// Pushes the helper binary, which writes the boot mode register via /dev/mem
+/// and calls the reboot syscall with RESTART2("loader"). This is more reliable
+/// than the ADB reboot service since busybox adbd doesn't support RESTART2.
+fn adb_reboot_to_loader(conn: &adb::AdbConn<adb::Connected>) {
+    #[cfg(feature = "adb-vendor")]
+    {
+        if let Err(e) = conn.push_file(LF_VENDOR_BIN, LF_VENDOR_REMOTE) {
+            die_err(&e);
+        }
+        // Ignore errors — device reboots mid-stream
+        let _ = conn.run_command(&format!("{LF_VENDOR_REMOTE} reboot loader"));
+    }
+    #[cfg(not(feature = "adb-vendor"))]
+    {
+        let _ = conn;
+        die(
+            &"Reboot to loader requires the 'adb-vendor' feature.\nBuild with: cargo build --features adb-vendor",
+            2,
+        );
+    }
+}
+
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
@@ -1763,6 +1822,16 @@ fn cmd_reset(path: Option<&str>, serial: Option<&str>, reporter: &Reporter) {
 }
 
 // ── Command definition helpers (shared between canonical and alias locations) ──
+
+/// Parse a u32 value that may be decimal or hex (0x prefix).
+fn parse_u32_maybe_hex(s: &str) -> std::result::Result<u32, String> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|e| format!("invalid hex value '{s}': {e}"))
+    } else {
+        s.parse::<u32>()
+            .map_err(|e| format!("invalid number '{s}': {e}"))
+    }
+}
 
 fn serial_arg() -> Arg {
     Arg::new("serial")
@@ -1786,6 +1855,11 @@ fn shell_command(name: &'static str) -> Command {
     Command::new(name)
         .about("Open interactive ADB shell")
         .arg(serial_arg())
+        .arg(
+            Arg::new("command")
+                .short('c')
+                .help("Run a command and print output (non-interactive)"),
+        )
 }
 
 // ── CLI definition ──────────────────────────────────────────────────
@@ -2029,14 +2103,14 @@ fn build_cli() -> Command {
                         .arg(
                             Arg::new("sector")
                                 .required(true)
-                                .value_parser(clap::value_parser!(u32))
-                                .help("Starting sector (1 sector = 512 bytes)"),
+                                .value_parser(parse_u32_maybe_hex)
+                                .help("Starting sector; accepts decimal or 0x hex"),
                         )
                         .arg(
                             Arg::new("count")
                                 .required(true)
-                                .value_parser(clap::value_parser!(u32))
-                                .help("Number of sectors (1 sector = 512 bytes; 2048 = 1 MB)"),
+                                .value_parser(parse_u32_maybe_hex)
+                                .help("Number of sectors (2048 = 1 MB); accepts 0x hex"),
                         )
                         .arg(Arg::new("outfile").required(true).help("Output file path")),
                 )
@@ -2047,8 +2121,8 @@ fn build_cli() -> Command {
                         .arg(
                             Arg::new("sector")
                                 .required(true)
-                                .value_parser(clap::value_parser!(u32))
-                                .help("Starting sector (1 sector = 512 bytes)"),
+                                .value_parser(parse_u32_maybe_hex)
+                                .help("Starting sector; accepts decimal or 0x hex"),
                         )
                         .arg(Arg::new("file").required(true).help("File to write")),
                 )
@@ -2072,14 +2146,14 @@ fn build_cli() -> Command {
                         .arg(
                             Arg::new("sector")
                                 .required(true)
-                                .value_parser(clap::value_parser!(u32))
-                                .help("Starting sector (1 sector = 512 bytes)"),
+                                .value_parser(parse_u32_maybe_hex)
+                                .help("Starting sector; accepts decimal or 0x hex"),
                         )
                         .arg(
                             Arg::new("count")
                                 .required(true)
-                                .value_parser(clap::value_parser!(u32))
-                                .help("Number of sectors (1 sector = 512 bytes; 2048 = 1 MB)"),
+                                .value_parser(parse_u32_maybe_hex)
+                                .help("Number of sectors (2048 = 1 MB); accepts 0x hex"),
                         ),
                 )
                 .subcommand(
@@ -2256,7 +2330,10 @@ fn dispatch_shell(sub: &ArgMatches, device: Option<&str>) {
     let serial = sub
         .get_one::<String>("serial")
         .map(std::string::String::as_str);
-    cmd_device_shell(device, serial);
+    let command = sub
+        .get_one::<String>("command")
+        .map(std::string::String::as_str);
+    cmd_device_shell(device, serial, command);
 }
 
 #[allow(clippy::expect_used)] // expect() calls guarded by clap required(true)

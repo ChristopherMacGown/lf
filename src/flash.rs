@@ -95,7 +95,11 @@ impl Reportable for EraseProgress<'_> {
         } else {
             (u64::from(self.erased) * 100 / u64::from(self.total)) as u32
         };
-        format!("Erasing {} {}% ({}/{} sectors)", self.name, pct, self.erased, self.total).into()
+        format!(
+            "Erasing {} {}% ({}/{} sectors)",
+            self.name, pct, self.erased, self.total
+        )
+        .into()
     }
 }
 
@@ -210,18 +214,25 @@ fn write_partition(
     // Erase the full partition extent before writing.
     // Critical for UBI partitions: stale erase blocks beyond the written data
     // confuse the kernel's UBI driver (mismatched image_seq from prior flashes).
-    if partition_sectors > 0 {
+    //
+    // Uses raw NAND block erase (EraseBlock/ERASE_FORCE, opcode 0x0b) rather
+    // than EraseLBA (opcode 0x25). SPI-NAND devices require block-level erase;
+    // EraseLBA silently fails on NAND flash.
+    if partition_sectors > 0 && flash_info.block_size > 0 {
+        let blk_size = u32::from(flash_info.block_size);
+        let start_block = entry.flash_offset / blk_size;
+        let block_count = partition_sectors.div_ceil(blk_size);
         let erase_name = entry.name.clone();
         reporter.report(Report::Progress(&EraseProgress {
             name: &erase_name,
             erased: 0,
-            total: partition_sectors,
+            total: block_count,
         }));
-        dev.erase_lba(entry.flash_offset, partition_sectors)?;
+        dev.erase_blocks(start_block, block_count)?;
         reporter.report(Report::Progress(&EraseProgress {
             name: &erase_name,
-            erased: partition_sectors,
-            total: partition_sectors,
+            erased: block_count,
+            total: block_count,
         }));
         reporter.report(Report::ProgressDone);
     }
@@ -251,28 +262,41 @@ fn write_partition(
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
-    // Verify: read back and compare
-    reporter.inline(&format!("  Verifying {}...", entry.name));
-    let readback = dev.read_lba(entry.flash_offset, sector_count)?;
-    if readback.len() < buf.len() {
-        return Err(Error::Firmware(format!(
-            "Verification failed for {}: read back {} bytes, expected {}",
-            entry.name,
-            readback.len(),
-            buf.len()
-        )));
-    }
-    if readback[..buf.len()] != buf[..] {
-        for (i, (a, b)) in readback.iter().zip(buf.iter()).enumerate() {
-            if a != b {
-                return Err(Error::Firmware(format!(
-                    "Verification failed for {}: mismatch at byte {} (read 0x{:02x}, expected 0x{:02x})",
-                    entry.name, i, a, b
-                )));
+    // Verify: read back and compare.
+    //
+    // U-Boot's rockusb has a 32MB read limit (RKUSB_READ_LIMIT_ADDR = 65536
+    // sectors). Reads beyond this return 0xCC-filled buffers. Skip verification
+    // for partitions that extend past the read limit.
+    const READ_LIMIT_SECTORS: u32 = 32 * 2048; // 32 MB
+    let end_sector = entry.flash_offset.saturating_add(sector_count);
+    if end_sector <= READ_LIMIT_SECTORS {
+        reporter.inline(&format!("  Verifying {}...", entry.name));
+        let readback = dev.read_lba(entry.flash_offset, sector_count)?;
+        if readback.len() < buf.len() {
+            return Err(Error::Firmware(format!(
+                "Verification failed for {}: read back {} bytes, expected {}",
+                entry.name,
+                readback.len(),
+                buf.len()
+            )));
+        }
+        if readback[..buf.len()] != buf[..] {
+            for (i, (a, b)) in readback.iter().zip(buf.iter()).enumerate() {
+                if a != b {
+                    return Err(Error::Firmware(format!(
+                        "Verification failed for {}: mismatch at byte {} (read 0x{:02x}, expected 0x{:02x})",
+                        entry.name, i, a, b
+                    )));
+                }
             }
         }
+        reporter.status(" OK");
+    } else {
+        reporter.status(&format!(
+            "  Skipping verify for {} (beyond 32MB read limit)",
+            entry.name
+        ));
     }
-    reporter.status(" OK");
     reporter.report(Report::Complete(&PartitionDone {
         name: &entry.name,
         flash_offset: entry.flash_offset,
@@ -304,9 +328,7 @@ fn compute_partition_extents(entries: &[FirmwareEntry], flash_total: u32) -> Vec
 
     let mut extents = vec![0u32; entries.len()];
     for (pos, &(idx, offset)) in writable.iter().enumerate() {
-        let next_offset = writable
-            .get(pos + 1)
-            .map_or(flash_total, |&(_, off)| off);
+        let next_offset = writable.get(pos + 1).map_or(flash_total, |&(_, off)| off);
         extents[idx] = next_offset.saturating_sub(offset);
     }
     extents
@@ -376,7 +398,15 @@ pub fn upgrade_firmware(
     // Write "parameter" (or "env") partition first
     for (i, entry) in fw.entries.iter().enumerate() {
         if (entry.name == "parameter" || entry.name == "env") && should_write(entry) {
-            write_partition(dev, fw, entry, &flash_info, partition_extent[i], opts, reporter)?;
+            write_partition(
+                dev,
+                fw,
+                entry,
+                &flash_info,
+                partition_extent[i],
+                opts,
+                reporter,
+            )?;
             break;
         }
     }
@@ -389,7 +419,15 @@ pub fn upgrade_firmware(
         if !should_write(entry) {
             continue;
         }
-        write_partition(dev, fw, entry, &flash_info, partition_extent[i], opts, reporter)?;
+        write_partition(
+            dev,
+            fw,
+            entry,
+            &flash_info,
+            partition_extent[i],
+            opts,
+            reporter,
+        )?;
     }
 
     dev.reset_device(0x00)?;

@@ -10,6 +10,7 @@ mod error;
 mod firmware;
 mod flash;
 mod loader;
+mod overlay;
 mod project;
 mod reporter;
 mod rootfs;
@@ -1061,9 +1062,9 @@ fn cmd_config_upgrade() {
 
 fn cmd_init(name: &str, device: &str, fetch: bool, reporter: &Reporter) {
     // Validate device exists
-    if devices::get_device(device).is_none() {
+    let Some(profile) = devices::get_device(device) else {
         die_unknown_device(device);
-    }
+    };
 
     let project_dir = Path::new(name);
 
@@ -1077,6 +1078,12 @@ fn cmd_init(name: &str, device: &str, fetch: bool, reporter: &Reporter) {
     // Create project structure
     if let Err(e) = project::init_project_structure(project_dir) {
         die(&format!("Failed to create project structure: {e}"), 1);
+    }
+
+    // Write overlay files (embedded templates + device-specific link_mount)
+    let overlay_dir = project_dir.join("overlay");
+    if let Err(e) = overlay::write_overlay(&overlay_dir, name, profile) {
+        die(&format!("Failed to write overlay files: {e}"), 1);
     }
 
     // Generate lf.toml
@@ -1825,12 +1832,18 @@ fn cmd_reset(path: Option<&str>, serial: Option<&str>, reporter: &Reporter) {
 
 /// Parse a u32 value that may be decimal or hex (0x prefix).
 fn parse_u32_maybe_hex(s: &str) -> std::result::Result<u32, String> {
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).map_err(|e| format!("invalid hex value '{s}': {e}"))
-    } else {
-        s.parse::<u32>()
-            .map_err(|e| format!("invalid number '{s}': {e}"))
-    }
+    s.strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .map_or_else(
+            || {
+                s.parse::<u32>()
+                    .map_err(|e| format!("invalid number '{s}': {e}"))
+            },
+            |hex| {
+                u32::from_str_radix(hex, 16)
+                    .map_err(|e| format!("invalid hex value '{s}': {e}"))
+            },
+        )
 }
 
 fn serial_arg() -> Arg {
@@ -1911,7 +1924,7 @@ fn build_cli() -> Command {
                 .arg(
                     Arg::new("device-profile")
                         .long("profile")
-                        .help("Device profile (default: from config or pico-pro-max)"),
+                        .help("Device profile (default: from config or pico-pro-max; see `lf device profiles`)"),
                 )
                 .arg(
                     Arg::new("fetch")
@@ -1922,7 +1935,13 @@ fn build_cli() -> Command {
         )
         .subcommand(
             Command::new("build")
+                .alias("b")
                 .about("Build firmware components")
+                .long_about(
+                    "Build firmware components.\n\n\
+                     Without a subcommand, builds all targets defined in lf.toml \
+                     and produces a flashable firmware image in the build/ directory.",
+                )
                 .arg(
                     Arg::new("variant")
                         .long("variant")
@@ -2006,6 +2025,7 @@ fn build_cli() -> Command {
         )
         .subcommand(
             Command::new("flash")
+                .alias("f")
                 .about("Flash firmware to device (handles maskrom automatically)")
                 .arg(serial_arg())
                 .arg(
@@ -2030,6 +2050,7 @@ fn build_cli() -> Command {
         )
         .subcommand(
             Command::new("device")
+                .alias("dev")
                 .about("Device management and low-level operations")
                 .subcommand_required(true)
                 .arg_required_else_help(true)
@@ -2181,6 +2202,7 @@ fn build_cli() -> Command {
         )
         .subcommand(
             Command::new("firmware")
+                .alias("fw")
                 .about("Firmware image operations")
                 .subcommand_required(true)
                 .arg_required_else_help(true)

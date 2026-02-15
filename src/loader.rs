@@ -741,7 +741,7 @@ const IDB_HEADER_SECTORS: u16 = 4;
 
 /// Build an RKNS-format idblock.img from DDR and SPL blobs.
 ///
-/// The RKNS "new IDB" format is used by RV1106 and newer SoCs:
+/// The RKNS "new IDB" format is used by RV1106 and newer chips:
 ///
 /// - Sector 0: `RKNS` header + 2 entry descriptors (with SHA-256 hashes)
 /// - Sectors 1–2: zeros

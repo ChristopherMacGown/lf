@@ -144,10 +144,20 @@ fn build_rootfs_img_docker(
 ) -> Result<()> {
     let max_leb = get_rootfs_max_leb_count(profile);
 
-    // Resolve to absolute paths for Docker volume mounts
+    // Resolve to absolute paths for Docker volume mounts.
+    // Mount the *directory* containing the tarball rather than the file itself —
+    // bind-mounting a single file fails on macOS/Colima (Docker creates a
+    // directory at the mount point instead of a file).
     let source_abs = source
         .canonicalize()
         .map_err(|e| Error::Build(format!("Failed to resolve source path: {e}")))?;
+    let source_dir = source_abs
+        .parent()
+        .ok_or_else(|| Error::Build("Source path has no parent directory".to_string()))?;
+    let source_name = source_abs
+        .file_name()
+        .ok_or_else(|| Error::Build("Source path has no filename".to_string()))?
+        .to_string_lossy();
 
     let output_dir = output_path
         .parent()
@@ -167,7 +177,7 @@ fn build_rootfs_img_docker(
          apt-get update -qq >/dev/null && \
          apt-get install -y -qq mtd-utils >/dev/null 2>&1 && \
          mkdir -p /work/rootfs && \
-         tar xzf /work/input.tar.gz -C /work/rootfs && \
+         tar xzf /input/{source_name} -C /work/rootfs && \
          mkdir -p /work/rootfs/dev /work/rootfs/proc /work/rootfs/sys /work/rootfs/run && \
          mkfs.ubifs -x lzo \
            -e {NAND_LEB_SIZE} -m {NAND_PAGE_SIZE} -c {max_leb} \
@@ -184,7 +194,7 @@ image=/work/rootfs.ubifs\\n' > /work/ubinize.cfg && \
         .arg("run")
         .arg("--rm")
         .arg("-v")
-        .arg(format!("{}:/work/input.tar.gz:ro", source_abs.display()))
+        .arg(format!("{}:/input:ro", source_dir.display()))
         .arg("-v")
         .arg(format!("{}:/output", output_dir_abs.display()))
         .arg("ubuntu:22.04")

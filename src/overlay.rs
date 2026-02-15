@@ -461,7 +461,7 @@ exit 0
 
 // ── link_mount generation ──────────────────────────────────────────────────
 
-/// Generate the link_mount script for a specific device profile.
+/// Generate the `link_mount` script for a specific device profile.
 ///
 /// The script varies by boot medium:
 /// - SPI-NAND: uses /dev/mtdN symlinks, ubifs mounts
@@ -664,7 +664,7 @@ struct OverlayFile {
     executable: bool,
 }
 
-/// Write all overlay files into `overlay_dir`, generating link_mount for the given device.
+/// Write all overlay files into `overlay_dir`, generating `link_mount` for the given device.
 pub fn write_overlay(
     overlay_dir: &Path,
     project_name: &str,
@@ -752,7 +752,7 @@ mod tests {
 
         assert!(script.contains("bootmedium=spi_nand"));
         assert!(script.contains("ln -sf /dev/mtd0 env"));
-        assert!(script.contains("ln -sf /dev/mtd6 rootfs"));
+        assert!(script.contains("ln -sf /dev/mtd7 rootfs"));
         assert!(script.contains("mount_part oem /oem ubifs"));
         assert!(script.contains("mount_part userdata /userdata ubifs"));
         // Should not contain mmcblk references

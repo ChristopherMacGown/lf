@@ -307,13 +307,13 @@ fn write_partition(
     Ok(())
 }
 
-fn should_write(entry: &FirmwareEntry) -> bool {
+pub fn should_write(entry: &FirmwareEntry) -> bool {
     entry.flash_offset != 0xFFFF_FFFF && entry.data_size != 0 && entry.path != "SELF"
 }
 
 /// Compute partition extents (in sectors) for each firmware entry.
 ///
-/// For each writable entry, the extent runs from its flash_offset to the
+/// For each writable entry, the extent runs from its `flash_offset` to the
 /// start of the next writable entry (or to the end of flash for the last one).
 /// Non-writable entries get extent 0.
 fn compute_partition_extents(entries: &[FirmwareEntry], flash_total: u32) -> Vec<u32> {

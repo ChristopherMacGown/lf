@@ -18,7 +18,7 @@ const DOCKER_IMAGE: &str = "lf-kernel-builder";
 /// Conservative: only disables things that are categorically impossible on this
 /// hardware (x86-specific, wrong platform thermal, etc.) to avoid breaking
 /// Kconfig dependency chains. Users can add more aggressive trimming via their
-/// own config_fragments in lf.toml.
+/// own `config_fragments` in `lf.toml`.
 const BUILTIN_TRIM_FRAGMENT: &str = "\
 # lf: built-in trim fragment for RV1103/RV1106
 # Conservative — only x86/platform-specific items that cannot exist on this SoC.
@@ -42,6 +42,12 @@ const BUILTIN_TRIM_FRAGMENT: &str = "\
 # -- Debug info (saves significant build time + image size) --
 # CONFIG_DEBUG_INFO_DWARF5 is not set
 # CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT is not set
+
+# -- Vendor storage (required for lf device serial read/write) --
+# The upstream defconfig enables the base driver but not the MTD backend,
+# so /dev/vendor_storage is never created on SPI-NAND devices.
+CONFIG_ROCKCHIP_VENDOR_STORAGE=y
+CONFIG_ROCKCHIP_MTD_VENDOR_STORAGE=y
 ";
 
 /// Paths to the kernel build outputs.
@@ -139,39 +145,7 @@ pub fn build_kernel(
         .arg(DOCKER_IMAGE)
         .args(["bash", "-c", &script]);
 
-    if reporter.is_verbose() {
-        let status = cmd
-            .status()
-            .map_err(|e| Error::Build(format!("Failed to run docker: {e}")))?;
-        if !status.success() {
-            return Err(Error::Build(format!(
-                "Kernel build failed (exit code {:?})",
-                status.code()
-            )));
-        }
-    } else {
-        let output = cmd
-            .output()
-            .map_err(|e| Error::Build(format!("Failed to run docker: {e}")))?;
-        if !output.status.success() {
-            // Combine stdout + stderr — make sends errors to both
-            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-            combined.push_str(&String::from_utf8_lossy(&output.stderr));
-            let tail: String = combined
-                .lines()
-                .rev()
-                .take(30)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err(Error::Build(format!(
-                "Kernel build failed (exit code {:?}):\n{tail}",
-                output.status.code()
-            )));
-        }
-    }
+    super::run_with_progress(&mut cmd, "Kernel", reporter)?;
 
     // Docker outputs zImage + DTB → now build FIT image in Rust
     let zimage_path = output_dir.join("zImage");

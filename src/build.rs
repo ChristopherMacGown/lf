@@ -7,9 +7,98 @@ pub mod uboot;
 
 use crate::error::{Error, Result};
 use crate::firmware::{RKAF_ENTRY_SIZE, RKAF_HEADER_SIZE, RKFW_HEADER_SIZE};
+use crate::reporter::Reporter;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Run a Docker (or other long-running) command with progress streaming.
+///
+/// - Verbose mode: inherits stdout/stderr directly (full output).
+/// - Normal mode: streams stderr line-by-line, showing a single progress line
+///   that overwrites itself. On failure, captures and returns the last 30 lines.
+pub fn run_with_progress(
+    cmd: &mut Command,
+    label: &str,
+    reporter: &Reporter,
+) -> Result<()> {
+    if reporter.is_verbose() {
+        let status = cmd
+            .status()
+            .map_err(|e| Error::Build(format!("Failed to run {label}: {e}")))?;
+        if !status.success() {
+            return Err(Error::Build(format!(
+                "{label} failed (exit code {:?})",
+                status.code()
+            )));
+        }
+        return Ok(());
+    }
+
+    // Stream stderr for progress, capture both for error reporting
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| Error::Build(format!("Failed to run {label}: {e}")))?;
+
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Build(format!("{label}: failed to capture stderr")))?;
+    let stderr_reader = io::BufReader::new(stderr);
+
+    let mut last_lines: Vec<String> = Vec::new();
+    let mut line_count = 0u32;
+
+    for line in stderr_reader.lines() {
+        let Ok(line) = line else { break };
+        line_count += 1;
+        last_lines.push(line.clone());
+        if last_lines.len() > 30 {
+            last_lines.remove(0);
+        }
+
+        // Show a compact progress line: truncate to terminal width
+        let display = if line.len() > 72 {
+            format!("  {label}: {}...", &line[..69])
+        } else {
+            format!("  {label}: {line}")
+        };
+        reporter.progress(&display);
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| Error::Build(format!("{label} wait failed: {e}")))?;
+
+    if line_count > 0 {
+        reporter.progress_done();
+    }
+
+    if !output.status.success() {
+        // Include any stdout in error output too
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        for line in stdout_str.lines() {
+            last_lines.push(line.to_string());
+        }
+        let tail = last_lines
+            .iter()
+            .rev()
+            .take(30)
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(Error::Build(format!(
+            "{label} failed (exit code {:?}):\n{tail}",
+            output.status.code()
+        )));
+    }
+
+    Ok(())
+}
 
 pub struct PackageEntry {
     pub name: String,
@@ -274,10 +363,11 @@ pub fn build_firmware_from_package(
         ("env".to_string(), 0x00_000_000),
         ("idblock".to_string(), 0x00_000_200),
         ("uboot".to_string(), 0x00_000_400),
-        ("boot".to_string(), 0x00_000_800),
-        ("oem".to_string(), 0x00_002_800),
-        ("userdata".to_string(), 0x00_011_800),
-        ("rootfs".to_string(), 0x00_016_800),
+        ("vnvm".to_string(), 0x00_000_800),
+        ("boot".to_string(), 0x00_000_A00),
+        ("oem".to_string(), 0x00_002_A00),
+        ("userdata".to_string(), 0x00_011_A00),
+        ("rootfs".to_string(), 0x00_016_A00),
     ]
     .iter()
     .cloned()

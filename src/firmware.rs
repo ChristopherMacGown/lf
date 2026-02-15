@@ -9,14 +9,18 @@ pub const RKFW_HEADER_SIZE: usize = 102; // 0x66
 pub const RKAF_HEADER_SIZE: usize = 140; // 0x8C
 pub const RKAF_ENTRY_SIZE: usize = 112; // 0x70
 
-fn read_le32(data: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+fn read_le32(data: &[u8], off: usize) -> Result<u32> {
+    data.get(off..off + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .ok_or_else(|| Error::Firmware(format!("Read u32 at offset {off} out of bounds")))
 }
 
-fn read_cstring(data: &[u8], off: usize, max: usize) -> String {
-    let slice = &data[off..off + max];
+fn read_cstring(data: &[u8], off: usize, max: usize) -> Result<String> {
+    let slice = data
+        .get(off..off + max)
+        .ok_or_else(|| Error::Firmware(format!("Read string at offset {off} len {max} out of bounds")))?;
     let end = slice.iter().position(|&b| b == 0).unwrap_or(max);
-    String::from_utf8_lossy(&slice[..end]).into_owned()
+    Ok(String::from_utf8_lossy(&slice[..end]).into_owned())
 }
 
 /// RKFW container header — all fields parsed from the binary format.
@@ -97,17 +101,20 @@ fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware> {
             return Err(Error::Firmware("RKFW header truncated".to_string()));
         }
         let hdr = RkfwHeader {
-            version: read_le32(&data, 0x06),
-            chip_type: read_le32(&data, 0x15),
-            boot_offset: read_le32(&data, 0x19),
-            boot_size: read_le32(&data, 0x1D),
-            fw_offset: read_le32(&data, 0x21),
-            fw_size: read_le32(&data, 0x25),
+            version: read_le32(&data, 0x06)?,
+            chip_type: read_le32(&data, 0x15)?,
+            boot_offset: read_le32(&data, 0x19)?,
+            boot_size: read_le32(&data, 0x1D)?,
+            fw_offset: read_le32(&data, 0x21)?,
+            fw_size: read_le32(&data, 0x25)?,
         };
 
         let bo = hdr.boot_offset as usize;
         let bs = hdr.boot_size as usize;
-        if bo + bs > data.len() {
+        let boot_end = bo.checked_add(bs).ok_or_else(|| {
+            Error::Firmware("RKFW boot offset + size overflow".to_string())
+        })?;
+        if boot_end > data.len() {
             return Err(Error::Firmware(
                 "RKFW boot section extends past end of file".to_string(),
             ));
@@ -115,7 +122,10 @@ fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware> {
 
         let fo = hdr.fw_offset as usize;
         let fs = hdr.fw_size as usize;
-        if fo + fs > data.len() {
+        let fw_end = fo.checked_add(fs).ok_or_else(|| {
+            Error::Firmware("RKFW firmware offset + size overflow".to_string())
+        })?;
+        if fw_end > data.len() {
             return Err(Error::Firmware(
                 "RKFW firmware section extends past end of file".to_string(),
             ));
@@ -127,7 +137,7 @@ fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware> {
             ));
         }
 
-        (Some(bo..bo + bs), Some(hdr), fo..fo + fs)
+        (Some(bo..boot_end), Some(hdr), fo..fw_end)
     } else if tag == b"RKAF" {
         (None, None, 0..data.len())
     } else {
@@ -140,11 +150,14 @@ fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware> {
         return Err(Error::Firmware("RKAF header truncated".to_string()));
     }
 
-    let model = read_cstring(rkaf, 0x08, 64);
-    let manufacturer = read_cstring(rkaf, 0x48, 64);
-    let entry_count = read_le32(rkaf, 0x88) as usize;
+    let model = read_cstring(rkaf, 0x08, 64)?;
+    let manufacturer = read_cstring(rkaf, 0x48, 64)?;
+    let entry_count = read_le32(rkaf, 0x88)? as usize;
 
-    let entries_end = RKAF_HEADER_SIZE + entry_count * RKAF_ENTRY_SIZE;
+    let entries_end = entry_count
+        .checked_mul(RKAF_ENTRY_SIZE)
+        .and_then(|n| n.checked_add(RKAF_HEADER_SIZE))
+        .ok_or_else(|| Error::Firmware("RKAF entry table size overflow".to_string()))?;
     if entries_end > rkaf.len() {
         return Err(Error::Firmware(
             "RKAF entry table extends past end of data".to_string(),
@@ -161,12 +174,12 @@ fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware> {
     for i in 0..entry_count {
         let base = RKAF_HEADER_SIZE + i * RKAF_ENTRY_SIZE;
         let entry = FirmwareEntry {
-            name: read_cstring(rkaf, base, 32),
-            path: read_cstring(rkaf, base + 0x20, 64),
-            data_offset: read_le32(rkaf, base + 0x60),
-            flash_offset: read_le32(rkaf, base + 0x64),
-            padded_size: read_le32(rkaf, base + 0x68),
-            data_size: read_le32(rkaf, base + 0x6C),
+            name: read_cstring(rkaf, base, 32)?,
+            path: read_cstring(rkaf, base + 0x20, 64)?,
+            data_offset: read_le32(rkaf, base + 0x60)?,
+            flash_offset: read_le32(rkaf, base + 0x64)?,
+            padded_size: read_le32(rkaf, base + 0x68)?,
+            data_size: read_le32(rkaf, base + 0x6C)?,
         };
 
         // Validate entry data range
@@ -406,12 +419,12 @@ mod tests {
     #[test]
     fn read_cstring_null_terminated() {
         let data = b"hello\0world";
-        assert_eq!(read_cstring(data, 0, 11), "hello");
+        assert_eq!(read_cstring(data, 0, 11).expect("unwrap"), "hello");
     }
 
     #[test]
     fn read_cstring_max_length() {
         let data = b"abcdefghij";
-        assert_eq!(read_cstring(data, 0, 5), "abcde");
+        assert_eq!(read_cstring(data, 0, 5).expect("unwrap"), "abcde");
     }
 }

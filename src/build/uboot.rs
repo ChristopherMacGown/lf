@@ -96,39 +96,7 @@ pub fn build_uboot(
         .arg(DOCKER_IMAGE)
         .args(["bash", "-c", &script]);
 
-    if reporter.is_verbose() {
-        // Stream stdout/stderr directly to terminal
-        let status = cmd
-            .status()
-            .map_err(|e| Error::Build(format!("Failed to run docker: {e}")))?;
-        if !status.success() {
-            return Err(Error::Build(format!(
-                "U-Boot build failed (exit code {:?})",
-                status.code()
-            )));
-        }
-    } else {
-        // Capture output — only show on failure
-        let output = cmd
-            .output()
-            .map_err(|e| Error::Build(format!("Failed to run docker: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let tail: String = stderr
-                .lines()
-                .rev()
-                .take(20)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err(Error::Build(format!(
-                "U-Boot build failed (exit code {:?}):\n{tail}",
-                output.status.code()
-            )));
-        }
-    }
+    super::run_with_progress(&mut cmd, "U-Boot", reporter)?;
 
     // Verify outputs exist
     let uboot_img = output_dir.join("uboot.img");

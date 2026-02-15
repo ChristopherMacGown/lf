@@ -50,22 +50,22 @@ fn main() {
             reboot_to_mode(mode);
         }
         _ => {
-            eprintln!("Unknown command: {}", args[1]);
+            println!("Unknown command: {}", args[1]);
             usage();
         }
     }
 }
 
 fn usage() -> ! {
-    eprintln!("Usage: lf-vendor read <id>");
-    eprintln!("       lf-vendor write <id> <hex-string>");
-    eprintln!("       lf-vendor reboot [loader|maskrom]");
+    println!("Usage: lf-vendor read <id>");
+    println!("       lf-vendor write <id> <hex-string>");
+    println!("       lf-vendor reboot [loader|maskrom]");
     std::process::exit(1);
 }
 
 fn parse_id(s: &str) -> u16 {
     s.parse().unwrap_or_else(|_| {
-        eprintln!("Invalid id: {s}");
+        println!("Invalid id: {s}");
         std::process::exit(1);
     })
 }
@@ -75,7 +75,7 @@ fn vendor_read(id: u16) {
         .read(true)
         .open("/dev/vendor_storage")
         .unwrap_or_else(|e| {
-            eprintln!("Failed to open /dev/vendor_storage: {e}");
+            println!("Failed to open /dev/vendor_storage: {e}");
             std::process::exit(1);
         });
 
@@ -88,7 +88,7 @@ fn vendor_read(id: u16) {
 
     let ret = unsafe { libc::ioctl(fd.as_raw_fd(), VENDOR_READ_IO as _, &mut req as *mut _) };
     if ret != 0 {
-        eprintln!("Vendor read ioctl failed: {ret}");
+        println!("Vendor read ioctl failed: {ret}");
         std::process::exit(1);
     }
 
@@ -101,12 +101,12 @@ fn vendor_read(id: u16) {
 
 fn vendor_write(id: u16, hex: &str) {
     let data = hex_decode(hex).unwrap_or_else(|| {
-        eprintln!("Invalid hex string");
+        println!("Invalid hex string");
         std::process::exit(1);
     });
 
     if data.len() > VENDOR_MAX_SIZE {
-        eprintln!(
+        println!(
             "Data too large: {} bytes (max {VENDOR_MAX_SIZE})",
             data.len()
         );
@@ -118,7 +118,7 @@ fn vendor_write(id: u16, hex: &str) {
         .write(true)
         .open("/dev/vendor_storage")
         .unwrap_or_else(|e| {
-            eprintln!("Failed to open /dev/vendor_storage: {e}");
+            println!("Failed to open /dev/vendor_storage: {e}");
             std::process::exit(1);
         });
 
@@ -132,7 +132,7 @@ fn vendor_write(id: u16, hex: &str) {
 
     let ret = unsafe { libc::ioctl(fd.as_raw_fd(), VENDOR_WRITE_IO as _, &mut req as *mut _) };
     if ret != 0 {
-        eprintln!("Vendor write ioctl failed: {ret}");
+        println!("Vendor write ioctl failed: {ret}");
         std::process::exit(1);
     }
 
@@ -164,12 +164,12 @@ fn reboot_to_mode(mode: &str) {
         "loader" => BOOT_BL_DOWNLOAD,
         "maskrom" => BOOT_BROM_DOWNLOAD,
         _ => {
-            eprintln!("Unknown reboot mode: {mode} (use 'loader' or 'maskrom')");
+            println!("Unknown reboot mode: {mode} (use 'loader' or 'maskrom')");
             std::process::exit(1);
         }
     };
 
-    eprintln!("Writing 0x{magic:08x} to boot mode register 0x{GRF_BOOT_MODE_REG:08x}");
+    println!("Writing 0x{magic:08x} to boot mode register 0x{GRF_BOOT_MODE_REG:08x}");
 
     let page_size: usize = 4096;
     let page_base = GRF_BOOT_MODE_REG & !(page_size - 1);
@@ -178,7 +178,7 @@ fn reboot_to_mode(mode: &str) {
     unsafe {
         let fd = libc::open(b"/dev/mem\0".as_ptr().cast(), libc::O_RDWR | libc::O_SYNC);
         if fd < 0 {
-            eprintln!("Failed to open /dev/mem");
+            println!("Failed to open /dev/mem");
             std::process::exit(1);
         }
 
@@ -191,24 +191,24 @@ fn reboot_to_mode(mode: &str) {
             page_base as libc::off_t,
         );
         if map == libc::MAP_FAILED {
-            eprintln!("mmap failed");
+            println!("mmap failed");
             libc::close(fd);
             std::process::exit(1);
         }
 
         let reg = map.byte_add(page_offset).cast::<u32>();
         let before = std::ptr::read_volatile(reg);
-        eprintln!("Register before: 0x{before:08x}");
+        println!("Register before: 0x{before:08x}");
 
         std::ptr::write_volatile(reg, magic);
 
         let after = std::ptr::read_volatile(reg);
-        eprintln!("Register after:  0x{after:08x}");
+        println!("Register after:  0x{after:08x}");
 
         libc::munmap(map, page_size);
         libc::close(fd);
 
-        eprintln!("Rebooting...");
+        println!("Rebooting...");
         libc::sync();
         // reboot(LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, RESTART2, "loader")
         libc::syscall(

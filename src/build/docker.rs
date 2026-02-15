@@ -314,33 +314,7 @@ pub fn build_rootfs_docker(
         .arg(&image_tag)
         .arg(temp_dir.path());
 
-    if reporter.is_verbose() {
-        // Stream output directly to terminal
-        let status = cmd
-            .status()
-            .map_err(|e| Error::Build(format!("Failed to execute docker buildx: {e}")))?;
-        if !status.success() {
-            return Err(Error::Build("Docker rootfs build failed".to_string()));
-        }
-    } else {
-        // Capture output — only show on failure
-        let build_output = cmd
-            .output()
-            .map_err(|e| Error::Build(format!("Failed to execute docker buildx: {e}")))?;
-        if !build_output.status.success() {
-            let stderr = String::from_utf8_lossy(&build_output.stderr);
-            let tail: String = stderr
-                .lines()
-                .rev()
-                .take(20)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err(Error::Build(format!("Docker rootfs build failed:\n{tail}")));
-        }
-    }
+    super::run_with_progress(&mut cmd, "Rootfs", reporter)?;
 
     // Extract rootfs tarball from container
     reporter.verbose("Extracting rootfs tarball...");

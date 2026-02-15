@@ -43,7 +43,7 @@ pub struct DeviceProfile {
 }
 
 // RV1106 SPI-NAND partition layout (256 MB flash)
-// Matches reference: 256K(env),256K@256K(idblock),512K(uboot),4M(boot),30M(oem),10M(userdata),210M(rootfs)
+// 256K(env),256K@256K(idblock),512K(uboot),256K(vnvm),4M(boot),30M(oem),10M(userdata),~210M(rootfs)
 const RV1106_NAND_PARTITIONS: &[PartitionLayout] = &[
     PartitionLayout {
         name: "env",
@@ -58,20 +58,24 @@ const RV1106_NAND_PARTITIONS: &[PartitionLayout] = &[
         sector_offset: 0x00_000_400, // 512K
     },
     PartitionLayout {
+        name: "vnvm",
+        sector_offset: 0x00_000_800, // 1024K — vendor storage for /dev/vendor_storage
+    },
+    PartitionLayout {
         name: "boot",
-        sector_offset: 0x00_000_800, // 1024K
+        sector_offset: 0x00_000_A00, // 1280K
     },
     PartitionLayout {
         name: "oem",
-        sector_offset: 0x00_002_800, // 5120K
+        sector_offset: 0x00_002_A00, // 5376K
     },
     PartitionLayout {
         name: "userdata",
-        sector_offset: 0x00_011_800, // 35840K
+        sector_offset: 0x00_011_A00, // 36096K
     },
     PartitionLayout {
         name: "rootfs",
-        sector_offset: 0x00_016_800, // 46080K
+        sector_offset: 0x00_016_A00, // 46336K
     },
 ];
 
@@ -91,20 +95,24 @@ const RV1103_NAND_PARTITIONS: &[PartitionLayout] = &[
         sector_offset: 0x00_000_400, // 512K
     },
     PartitionLayout {
+        name: "vnvm",
+        sector_offset: 0x00_000_800, // 1024K — vendor storage for /dev/vendor_storage
+    },
+    PartitionLayout {
         name: "boot",
-        sector_offset: 0x00_000_800, // 1024K
+        sector_offset: 0x00_000_A00, // 1280K
     },
     PartitionLayout {
         name: "oem",
-        sector_offset: 0x00_002_800, // 5120K
+        sector_offset: 0x00_002_A00, // 5376K
     },
     PartitionLayout {
         name: "userdata",
-        sector_offset: 0x00_011_800, // 35840K
+        sector_offset: 0x00_011_A00, // 36096K
     },
     PartitionLayout {
         name: "rootfs",
-        sector_offset: 0x00_014_800, // 41984K
+        sector_offset: 0x00_014_A00, // 42240K
     },
 ];
 
@@ -329,8 +337,8 @@ pub fn list_devices() -> Vec<&'static str> {
     DEVICES.iter().map(|d| d.name).collect()
 }
 
-/// RKFW chip type: SoC name without "RV" prefix, as 4 ASCII bytes big-endian.
-/// e.g. RV1106 → "1106" → 0x31313036
+/// RKFW chip type: `SoC` name without "RV" prefix, as 4 ASCII bytes big-endian.
+/// e.g. RV1106 → "1106" → `0x31313036`
 pub fn rkfw_chip_type(profile: &DeviceProfile) -> u32 {
     let name = match profile.soc {
         SocType::RV1103 => b"1103",
@@ -374,8 +382,9 @@ mod tests {
         assert_eq!(dev.flash_mb, Some(256));
 
         let pmap = partition_map(dev);
-        assert_eq!(pmap.get("rootfs"), Some(&0x00_016_800));
-        assert_eq!(pmap.get("boot"), Some(&0x00_000_800));
+        assert_eq!(pmap.get("vnvm"), Some(&0x00_000_800));
+        assert_eq!(pmap.get("boot"), Some(&0x00_000_A00));
+        assert_eq!(pmap.get("rootfs"), Some(&0x00_016_A00));
     }
 
     #[test]
@@ -386,7 +395,8 @@ mod tests {
         assert_eq!(dev.flash_mb, Some(128));
 
         let pmap = partition_map(dev);
-        assert_eq!(pmap.get("rootfs"), Some(&0x00_014_800));
+        assert_eq!(pmap.get("vnvm"), Some(&0x00_000_800));
+        assert_eq!(pmap.get("rootfs"), Some(&0x00_014_A00));
     }
 
     #[test]

@@ -83,7 +83,7 @@ const fn align_up(size: usize, alignment: usize) -> usize {
     size.div_ceil(alignment) * alignment
 }
 
-/// Helper to reduce boilerplate — maps vm_fdt errors to our Error type.
+/// Helper to reduce boilerplate — maps `vm_fdt` errors to our Error type.
 macro_rules! fdt_try {
     ($expr:expr) => {
         $expr.map_err(|e| Error::Build(format!("FIT: {e}")))

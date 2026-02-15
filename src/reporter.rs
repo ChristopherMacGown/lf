@@ -126,14 +126,11 @@ impl Reporter {
     }
 
     /// Convenience: report a plain string as Progress (overwrites current line).
-    /// Used by flash progress bars; not yet wired into build pipeline.
-    #[allow(dead_code)]
     pub fn progress(&self, msg: &str) {
         self.report(Report::Progress(&Msg(msg)));
     }
 
     /// Convenience: end a progress sequence (prints newline).
-    #[allow(dead_code)]
     pub fn progress_done(&self) {
         self.report(Report::ProgressDone);
     }

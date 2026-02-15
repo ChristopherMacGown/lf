@@ -92,6 +92,76 @@ struct DeviceHwInfoJson {
     capabilities: String,
 }
 
+/// Resolve an output file path with project-aware defaults.
+///
+/// - If `explicit` is `Some`, returns it as-is.
+/// - If in a project (lf.toml found), returns `<project_root>/build/<device>/<filename>`.
+/// - Otherwise, returns `<filename>` (CWD).
+fn resolve_build_output(
+    explicit: Option<&str>,
+    default_filename: &str,
+    device_hint: Option<&str>,
+) -> String {
+    if let Some(path) = explicit {
+        return path.to_string();
+    }
+
+    if let Some(project_root) = project::find_project_root() {
+        // Resolve device: explicit hint, project.device, or single target
+        let device = device_hint.map(str::to_string).or_else(|| {
+            let config_path = project_root.join("lf.toml");
+            let config = project::load_config(&config_path).ok()?;
+            config
+                .project
+                .device
+                .or_else(|| (config.targets.len() == 1).then(|| config.targets[0].device.clone()))
+        });
+
+        if let Some(device) = device {
+            let path = project_root
+                .join("build")
+                .join(&device)
+                .join(default_filename);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            return path.display().to_string();
+        }
+    }
+
+    default_filename.to_string()
+}
+
+/// Resolve output path for `fw pack` — uses `build/<device>-update.img` format.
+fn resolve_pack_output(explicit: Option<&str>, device_hint: Option<&str>) -> String {
+    if let Some(path) = explicit {
+        return path.to_string();
+    }
+
+    if let Some(project_root) = project::find_project_root() {
+        let device = device_hint.map(str::to_string).or_else(|| {
+            let config_path = project_root.join("lf.toml");
+            let config = project::load_config(&config_path).ok()?;
+            config
+                .project
+                .device
+                .or_else(|| (config.targets.len() == 1).then(|| config.targets[0].device.clone()))
+        });
+
+        if let Some(device) = device {
+            let path = project_root
+                .join("build")
+                .join(format!("{device}-update.img"));
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            return path.display().to_string();
+        }
+    }
+
+    "update.img".to_string()
+}
+
 fn cmd_device_list(reporter: &Reporter) {
     let devices = match usb_protocol::list_devices() {
         Ok(d) => d,
@@ -507,7 +577,104 @@ fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String], rep
     reporter.complete(&format!("Environment image written to {output}"));
 }
 
-fn cmd_build_project(target_name: Option<&str>, clean: bool, reporter: &Reporter) {
+fn cmd_build_kernel(output_dir: Option<&str>, reporter: &Reporter) {
+    let Some(project_root) = project::find_project_root() else {
+        die(
+            &"Could not find lf.toml. Run 'lf init' to create a new project.",
+            2,
+        );
+    };
+    let config_path = project_root.join("lf.toml");
+    let config = match project::load_config(&config_path) {
+        Ok(cfg) => cfg,
+        Err(e) => die_err(&e),
+    };
+
+    let device_name = config.project.device.as_deref().unwrap_or_else(|| {
+        if config.targets.len() == 1 {
+            config.targets[0].device.as_str()
+        } else {
+            die(
+                &"Multiple targets in lf.toml; set project.device to select one",
+                2,
+            );
+        }
+    });
+    let Some(profile) = devices::get_device(device_name) else {
+        die_unknown_device(device_name);
+    };
+
+    let kernel_config = config.kernel.as_ref().unwrap_or_else(|| {
+        die(&"No [kernel] section in lf.toml", 2);
+    });
+
+    let kernel_src = kernel_config
+        .path
+        .as_ref()
+        .map(|p| project_root.join(p))
+        .or_else(|| config.sources.kernel.clone())
+        .unwrap_or_else(|| {
+            die(
+                &"No kernel source path (set [kernel].path or sources.kernel in lf.toml)",
+                2,
+            );
+        });
+
+    let rkbin = project_root.join(&config.sources.rkbin);
+    let toolchain = match build::uboot::discover_toolchain(
+        config.sources.toolchain.as_deref(),
+        &rkbin,
+    ) {
+        Ok(tc) => tc,
+        Err(e) => die_err(&e),
+    };
+
+    let out_dir = output_dir.map_or_else(
+        || project_root.join("build").join(device_name),
+        PathBuf::from,
+    );
+    std::fs::create_dir_all(&out_dir).unwrap_or_else(|e| {
+        die(&format!("Failed to create output dir: {e}"), 1);
+    });
+
+    let defconfig = kernel_config.defconfig.as_deref();
+    let dtb_override = kernel_config.dtb.as_deref();
+    let fragments: Vec<PathBuf> = kernel_config
+        .config_fragments
+        .iter()
+        .map(|f| project_root.join(f))
+        .collect();
+
+    reporter.status(&format!("Building kernel for {device_name}"));
+    reporter.verbose(&format!("  Source:    {}", kernel_src.display()));
+    reporter.verbose(&format!("  Toolchain: {}", toolchain.display()));
+    if let Some(dc) = defconfig {
+        reporter.verbose(&format!("  Defconfig: {dc}"));
+    }
+
+    match build::kernel::build_kernel(
+        &kernel_src,
+        &toolchain,
+        profile,
+        defconfig,
+        &fragments,
+        dtb_override,
+        &out_dir,
+        reporter,
+    ) {
+        Ok(out) => {
+            reporter.complete(&format!("boot.img written to {}", out.boot_img.display()));
+        }
+        Err(e) => die_err(&e),
+    }
+}
+
+fn cmd_build_project(
+    target_name: Option<&str>,
+    clean: bool,
+    output_override: Option<&str>,
+    reporter: &Reporter,
+) {
     // Find project root
     let Some(project_root) = project::find_project_root() else {
         die(
@@ -561,7 +728,7 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool, reporter: &Reporter
         build_config
             .build_dir
             .as_deref()
-            .unwrap_or(Path::new("build")),
+            .unwrap_or_else(|| Path::new("build")),
     );
 
     // Clean if requested
@@ -901,7 +1068,10 @@ fn cmd_build_project(target_name: Option<&str>, clean: bool, reporter: &Reporter
         let manufacturer = build_config.manufacturer.as_deref().unwrap_or("Luckfox");
         let partition_offsets = devices::partition_map(device_profile);
 
-        let fw_output = build_dir.join(format!("{}-update.img", target.device));
+        let fw_output = output_override.map_or_else(
+            || build_dir.join(format!("{}-update.img", target.device)),
+            PathBuf::from,
+        );
         reporter.verbose(&format!("  Model: {model}"));
         reporter.verbose(&format!("  Manufacturer: {manufacturer}"));
 
@@ -1477,7 +1647,23 @@ fn cmd_flash(
             }
         },
         Err(_) => {
-            // Phase 2: No rockusb device — look for a running device
+            // Phase 2: No rockusb device — look for a running device.
+            // In dry-run mode, don't reboot the device — just show the
+            // partition plan from the firmware image and exit.
+            if dry_run {
+                reporter.status("Dry run — no device in loader/maskrom mode, showing firmware plan:");
+                for entry in &fw.entries {
+                    if flash::should_write(entry) {
+                        let sectors = entry.data_size.div_ceil(512);
+                        reporter.status(&format!(
+                            "  {} @ sector 0x{:X} ({} sectors, {} bytes)",
+                            entry.name, entry.flash_offset, sectors, entry.data_size
+                        ));
+                    }
+                }
+                std::process::exit(0);
+            }
+
             let devices = match usb_protocol::list_devices() {
                 Ok(d) => d,
                 Err(e) => die_err(&e),
@@ -1733,6 +1919,8 @@ fn adb_ensure_helper(conn: &adb::AdbConn<adb::Connected>) {
         if let Err(e) = conn.push_file(LF_VENDOR_BIN, LF_VENDOR_REMOTE) {
             die_err(&e);
         }
+        // Busybox adbd may ignore the SEND mode bits — ensure +x explicitly
+        let _ = conn.run_command(&format!("chmod 755 {LF_VENDOR_REMOTE}"));
     }
     #[cfg(not(feature = "adb-vendor"))]
     {
@@ -1752,7 +1940,10 @@ fn adb_vendor_read(conn: &adb::AdbConn<adb::Connected>, id: u16) {
     };
     let out = String::from_utf8_lossy(&output).trim().to_string();
     // Helper prints hex on success, error messages on failure
-    if out.is_empty() || out.contains("Failed") || out.contains("error") || out.contains("Usage") {
+    if out.is_empty() {
+        die(&"No response from vendor storage helper (is /dev/vendor_storage available?)", 5);
+    }
+    if out.contains("Failed") || out.contains("error") || out.contains("Usage") {
         die(&out, 5);
     }
     let hex = &out;
@@ -1795,6 +1986,7 @@ fn adb_reboot_to_loader(conn: &adb::AdbConn<adb::Connected>) {
         if let Err(e) = conn.push_file(LF_VENDOR_BIN, LF_VENDOR_REMOTE) {
             die_err(&e);
         }
+        let _ = conn.run_command(&format!("chmod 755 {LF_VENDOR_REMOTE}"));
         // Ignore errors — device reboots mid-stream
         let _ = conn.run_command(&format!("{LF_VENDOR_REMOTE} reboot loader"));
     }
@@ -1953,6 +2145,12 @@ fn build_cli() -> Command {
                         .action(ArgAction::SetTrue)
                         .help("Clean build artifacts before building"),
                 )
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .help("Override firmware image output path"),
+                )
                 .subcommand(
                     Command::new("loader")
                         .about("Build download.bin (boot loader)")
@@ -1975,8 +2173,13 @@ fn build_cli() -> Command {
                             Arg::new("output")
                                 .short('o')
                                 .long("output")
-                                .default_value("download.bin")
-                                .help("Output file path"),
+                                .help("Output file path (default: download.bin, or build/<device>/download.bin in a project)"),
+                        )
+                        .arg(
+                            Arg::new("pack")
+                                .long("pack")
+                                .action(ArgAction::SetTrue)
+                                .help("Repack firmware image after building"),
                         ),
                 )
                 .subcommand(
@@ -1991,14 +2194,19 @@ fn build_cli() -> Command {
                             Arg::new("output")
                                 .short('o')
                                 .long("output")
-                                .default_value("env.img")
-                                .help("Output file path"),
+                                .help("Output file path (default: env.img, or build/<device>/env.img in a project)"),
                         )
                         .arg(
                             Arg::new("var")
                                 .long("var")
                                 .action(ArgAction::Append)
                                 .help("Additional environment variables (KEY=VALUE)"),
+                        )
+                        .arg(
+                            Arg::new("pack")
+                                .long("pack")
+                                .action(ArgAction::SetTrue)
+                                .help("Repack firmware image after building"),
                         ),
                 )
                 .subcommand(
@@ -2018,8 +2226,29 @@ fn build_cli() -> Command {
                             Arg::new("output")
                                 .short('o')
                                 .long("output")
-                                .default_value("rootfs.img")
-                                .help("Output file path"),
+                                .help("Output file path (default: rootfs.img, or build/<device>/rootfs.img in a project)"),
+                        )
+                        .arg(
+                            Arg::new("pack")
+                                .long("pack")
+                                .action(ArgAction::SetTrue)
+                                .help("Repack firmware image after building"),
+                        ),
+                )
+                .subcommand(
+                    Command::new("kernel")
+                        .about("Build boot.img (kernel + DTB as FIT image)")
+                        .arg(
+                            Arg::new("output")
+                                .short('o')
+                                .long("output")
+                                .help("Output directory (default: build/<device>/)"),
+                        )
+                        .arg(
+                            Arg::new("pack")
+                                .long("pack")
+                                .action(ArgAction::SetTrue)
+                                .help("Repack firmware image after building"),
                         ),
                 ),
         )
@@ -2230,15 +2459,13 @@ fn build_cli() -> Command {
                         .arg(
                             Arg::new("base-dir")
                                 .long("base-dir")
-                                .default_value(".")
-                                .help("Base directory containing image files"),
+                                .help("Base directory containing image files (default: package-file's directory)"),
                         )
                         .arg(
                             Arg::new("output")
                                 .short('o')
                                 .long("output")
-                                .default_value("update.img")
-                                .help("Output file path"),
+                                .help("Output file path (default: update.img, or build/<device>-update.img in a project)"),
                         )
                         .arg(
                             Arg::new("device-profile")
@@ -2358,16 +2585,45 @@ fn dispatch_shell(sub: &ArgMatches, device: Option<&str>) {
     cmd_device_shell(device, serial, command);
 }
 
+/// Given an output file path, return the sibling `package-file` path for use in hints.
+fn package_file_hint(output: &Path) -> String {
+    let dir = output.parent().unwrap_or_else(|| Path::new("."));
+    if dir.as_os_str().is_empty() {
+        "package-file".to_string()
+    } else {
+        dir.join("package-file").display().to_string()
+    }
+}
+
 #[allow(clippy::expect_used)] // expect() calls guarded by clap required(true)
 fn dispatch_pack(sub: &ArgMatches, reporter: &Reporter) {
     let package_file = sub
         .get_one::<String>("package-file")
         .expect("required by clap");
-    let base_dir = sub.get_one::<String>("base-dir").expect("required by clap");
-    let output = sub.get_one::<String>("output").expect("required by clap");
+    let base_dir_default;
+    let base_dir = if let Some(d) = sub.get_one::<String>("base-dir") {
+        d.as_str()
+    } else {
+        // Default to the directory containing the package-file
+        let parent = Path::new(package_file).parent().unwrap_or_else(|| Path::new("."));
+        base_dir_default = if parent.as_os_str().is_empty() {
+            ".".to_string()
+        } else {
+            parent.to_string_lossy().into_owned()
+        };
+        &base_dir_default
+    };
+    let explicit_output = sub
+        .get_one::<String>("output")
+        .map(std::string::String::as_str);
     let device_profile = sub
         .get_one::<String>("device-profile")
         .map(std::string::String::as_str);
+
+    // For pack, default is build/<device>-update.img (not build/<device>/update.img)
+    let output_resolved = resolve_pack_output(explicit_output, device_profile);
+    let output = output_resolved.as_str();
+
     let model = sub
         .get_one::<String>("model")
         .map(std::string::String::as_str);
@@ -2429,26 +2685,72 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                         let rkbin_base = sub
                             .get_one::<String>("rkbin-base")
                             .map(std::string::String::as_str);
-                        let output = sub.get_one::<String>("output").expect("has default");
-                        cmd_build_loader(ini_file, profile, rkbin_base, output, reporter);
+                        let explicit = sub
+                            .get_one::<String>("output")
+                            .map(std::string::String::as_str);
+                        let output =
+                            resolve_build_output(explicit, "download.bin", profile);
+                        cmd_build_loader(ini_file, profile, rkbin_base, &output, reporter);
+                        if sub.get_flag("pack") {
+                            cmd_build_project(None, false, None, reporter);
+                        } else {
+                            let pkg = package_file_hint(Path::new(&output));
+                            reporter.status(&format!("Run `lf fw pack {pkg}` to repack firmware image"));
+                        }
                     }
                     ("env", sub) => {
                         let device_name =
                             sub.get_one::<String>("profile").expect("required by clap");
-                        let output = sub.get_one::<String>("output").expect("required by clap");
+                        let explicit = sub
+                            .get_one::<String>("output")
+                            .map(std::string::String::as_str);
+                        let output =
+                            resolve_build_output(explicit, "env.img", Some(device_name));
                         let extra_vars: Vec<String> = sub
                             .get_many::<String>("var")
                             .unwrap_or_default()
                             .cloned()
                             .collect();
-                        cmd_build_env(device_name, output, &extra_vars, reporter);
+                        cmd_build_env(device_name, &output, &extra_vars, reporter);
+                        if sub.get_flag("pack") {
+                            cmd_build_project(None, false, None, reporter);
+                        } else {
+                            let pkg = package_file_hint(Path::new(&output));
+                            reporter.status(&format!("Run `lf fw pack {pkg}` to repack firmware image"));
+                        }
                     }
                     ("rootfs", sub) => {
                         let source = sub.get_one::<String>("source").expect("required by clap");
                         let device_name =
                             sub.get_one::<String>("profile").expect("required by clap");
-                        let output = sub.get_one::<String>("output").expect("required by clap");
-                        cmd_build_rootfs(source, device_name, output, reporter);
+                        let explicit = sub
+                            .get_one::<String>("output")
+                            .map(std::string::String::as_str);
+                        let output =
+                            resolve_build_output(explicit, "rootfs.img", Some(device_name));
+                        cmd_build_rootfs(source, device_name, &output, reporter);
+                        if sub.get_flag("pack") {
+                            cmd_build_project(None, false, None, reporter);
+                        } else {
+                            let pkg = package_file_hint(Path::new(&output));
+                            reporter.status(&format!("Run `lf fw pack {pkg}` to repack firmware image"));
+                        }
+                    }
+                    ("kernel", sub) => {
+                        let output = sub
+                            .get_one::<String>("output")
+                            .map(std::string::String::as_str);
+                        cmd_build_kernel(output, reporter);
+                        if sub.get_flag("pack") {
+                            cmd_build_project(None, false, None, reporter);
+                        } else {
+                            // kernel output is a directory (build/<device>/), not a file
+                            let pkg = output.map_or_else(
+                                || "build/<device>/package-file".to_string(),
+                                |d| Path::new(d).join("package-file").display().to_string(),
+                            );
+                            reporter.status(&format!("Run `lf fw pack {pkg}` to repack firmware image"));
+                        }
                     }
                     _ => unreachable!(),
                 }
@@ -2457,7 +2759,10 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                     .get_one::<String>("variant")
                     .map(std::string::String::as_str);
                 let clean = sub.get_flag("clean");
-                cmd_build_project(target, clean, reporter);
+                let output = sub
+                    .get_one::<String>("output")
+                    .map(std::string::String::as_str);
+                cmd_build_project(target, clean, output, reporter);
             }
         }
         Some(("flash", sub)) => {

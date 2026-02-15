@@ -631,11 +631,11 @@ impl Device<Loader> {
         Ok(())
     }
 
-    /// Erase raw NAND blocks. Opcode 0x0b (ERASE_FORCE).
+    /// Erase raw NAND blocks. Opcode 0x0b (`ERASE_FORCE`).
     ///
     /// Unlike `erase_lba` (opcode 0x25), this performs actual NAND block erase
     /// and is required for SPI-NAND devices. The address is in blocks (not sectors).
-    /// `sectors_per_block` from FlashInfo is used to convert.
+    /// `sectors_per_block` from `FlashInfo` is used to convert.
     pub fn erase_blocks(&self, block: u32, count: u32) -> Result<()> {
         const MAX_ERASE_BLOCKS: u32 = 16;
         let mut remaining = count;

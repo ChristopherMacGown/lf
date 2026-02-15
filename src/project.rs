@@ -181,12 +181,12 @@ device = "{device}"
 rkbin = "~/.cache/lf/rkbin"
 toolchain = "~/.cache/lf/luckfox-sdk/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf"
 uboot = "~/.cache/lf/luckfox-sdk/sysdrv/source/uboot/u-boot"
-# kernel = "~/.cache/lf/luckfox-sdk/sysdrv/source/kernel"
+kernel = "~/.cache/lf/luckfox-sdk/sysdrv/source/kernel"
 
 [kernel]
 # prebuilt = "prebuilt/boot.img"
-# path = "~/.cache/lf/luckfox-sdk/sysdrv/source/kernel"
-# defconfig = "luckfox_rv1106_linux_defconfig"
+path = "~/.cache/lf/luckfox-sdk/sysdrv/source/kernel"
+defconfig = "luckfox_rv1106_linux_defconfig"
 
 [uboot]
 # Built from sources.uboot by default (with rockusb always enabled).

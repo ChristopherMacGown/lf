@@ -291,6 +291,12 @@ impl<State> AdbConn<State> {
 
         let mut payload = Vec::new();
         if msg.data_length > 0 {
+            if msg.data_length > MAX_PAYLOAD {
+                return Err(RecvError::Fatal(format!(
+                    "ADB payload too large: {} bytes (max {MAX_PAYLOAD})",
+                    msg.data_length
+                )));
+            }
             payload = vec![0u8; msg.data_length as usize];
             let mut offset = 0;
             while offset < payload.len() {
@@ -442,7 +448,8 @@ impl AdbConn<Connected> {
                             let err_len = u32::from_le_bytes([
                                 payload[4], payload[5], payload[6], payload[7],
                             ]) as usize;
-                            let err_msg = if payload.len() >= 8 + err_len {
+                            let err_len = err_len.min(payload.len().saturating_sub(8));
+                            let err_msg = if err_len > 0 {
                                 String::from_utf8_lossy(&payload[8..8 + err_len]).to_string()
                             } else {
                                 "unknown error".to_string()

@@ -20,7 +20,7 @@ fn format_mtd_size(bytes: u32) -> String {
 ///
 /// Format matches reference Luckfox sysupgrade firmware:
 /// - mtdparts with sequential layout (only idblock gets explicit @offset)
-/// - sys_bootargs with leading space (U-Boot prepends its own args)
+/// - `sys_bootargs` with leading space (U-Boot prepends its own args)
 /// - No bootdelay/baudrate (U-Boot uses compiled-in defaults)
 pub fn generate_env_txt(profile: &DeviceProfile, extra_vars: &[(String, String)]) -> String {
     let mut lines = Vec::new();
@@ -156,6 +156,11 @@ fn uboot_crc32(data: &[u8]) -> u32 {
 /// Format: 4-byte CRC32 (little-endian) + env data padded to `size_bytes`.
 /// Env data is `key=value\0` pairs terminated by an extra `\0`.
 pub fn build_env_img(env_txt_content: &str, output_path: &Path, size_bytes: usize) -> Result<()> {
+    if size_bytes < 5 {
+        return Err(Error::Build(format!(
+            "Environment image size ({size_bytes}) too small (minimum 5 bytes: 4-byte CRC + 1 byte data)"
+        )));
+    }
     // Env data area = total size minus 4-byte CRC header
     let data_size = size_bytes - 4;
 
@@ -208,12 +213,12 @@ mod tests {
 
         // Must match reference firmware format exactly
         assert!(
-            env.contains("mtdparts=spi-nand0:256K(env),256K@256K(idblock),512K(uboot),4M(boot),30M(oem),10M(userdata),210M(rootfs)"),
+            env.contains("mtdparts=spi-nand0:256K(env),256K@256K(idblock),512K(uboot),256K(vnvm),4M(boot),30M(oem),10M(userdata),"),
             "mtdparts mismatch: {env}"
         );
         assert!(
             env.contains(
-                "sys_bootargs= ubi.mtd=6 root=ubi0:rootfs rootfstype=ubifs rk_dma_heap_cma=1M"
+                "sys_bootargs= ubi.mtd=7 root=ubi0:rootfs rootfstype=ubifs rk_dma_heap_cma=1M"
             ),
             "sys_bootargs mismatch: {env}"
         );

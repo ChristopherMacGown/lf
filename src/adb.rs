@@ -14,11 +14,11 @@ const ADB_SUBCLASS: u8 = 0x42;
 const ADB_PROTOCOL: u8 = 0x01;
 
 // ADB protocol constants
-const A_CNXN: u32 = 0x4e58_4e43; // "CNXN"
-const A_OPEN: u32 = 0x4e45_504f; // "OPEN"
-const A_OKAY: u32 = 0x5941_4b4f; // "OKAY"
-const A_CLSE: u32 = 0x4553_4c43; // "CLSE"
-const A_WRTE: u32 = 0x4554_5257; // "WRTE"
+const A_CNXN: u32 = u32::from_le_bytes(*b"CNXN");
+const A_OPEN: u32 = u32::from_le_bytes(*b"OPEN");
+const A_OKAY: u32 = u32::from_le_bytes(*b"OKAY");
+const A_CLSE: u32 = u32::from_le_bytes(*b"CLSE");
+const A_WRTE: u32 = u32::from_le_bytes(*b"WRTE");
 
 const ADB_VERSION: u32 = 0x0100_0000;
 const MAX_PAYLOAD: u32 = 4096;

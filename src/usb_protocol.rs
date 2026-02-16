@@ -12,7 +12,7 @@ const TIMEOUT: Duration = Duration::from_millis(2000);
 const MAX_BULK_CHUNK: usize = 131_072; // 128 KB
 pub const MAX_LBA_SECTORS: u16 = 16384; // 8 MiB per raw command
 
-const CSW_SIGNATURE: u32 = 0x5553_4253; // "USBS"
+const CSW_SIGNATURE: u32 = u32::from_le_bytes(*b"USBS");
 
 const FLAG_IN: u8 = 0x80;
 const FLAG_OUT: u8 = 0x00;

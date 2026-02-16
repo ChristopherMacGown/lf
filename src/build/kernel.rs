@@ -4,7 +4,6 @@ use crate::devices::DeviceProfile;
 use crate::error::{Error, Result};
 use crate::reporter::Reporter;
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -42,6 +41,12 @@ const BUILTIN_TRIM_FRAGMENT: &str = "\
 # -- Debug info (saves significant build time + image size) --
 # CONFIG_DEBUG_INFO_DWARF5 is not set
 # CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT is not set
+
+# -- USB gadget: ECM (required for macOS USB networking) --
+# The upstream defconfig enables RNDIS but not ECM.  The lf overlay
+# configures ECM by default (RNDIS does not work on macOS).
+CONFIG_USB_CONFIGFS_ECM=y
+CONFIG_USB_F_ECM=y
 
 # -- Vendor storage (required for lf device serial read/write) --
 # The upstream defconfig enables the base driver but not the MTD backend,
@@ -87,8 +92,13 @@ pub fn build_kernel(
     let defconfig = defconfig.unwrap_or(DEFAULT_DEFCONFIG);
     let dtb_name = dtb_name_from_profile(profile, dtb_override);
 
+    // Validate shell-interpolated parameters
+    super::shell_safe(defconfig)?;
+    super::shell_safe(&cross_compile)?;
+    super::shell_safe(&dtb_name)?;
+
     // Ensure Docker image exists
-    ensure_docker_image(reporter)?;
+    super::docker::ensure_image(DOCKER_IMAGE, KERNEL_DOCKERFILE, reporter)?;
 
     // Ensure output directory exists
     std::fs::create_dir_all(output_dir)
@@ -187,22 +197,7 @@ fn dtb_name_from_profile(profile: &DeviceProfile, dtb_override: Option<&str>) ->
     profile.dts.replace(".dts", ".dtb")
 }
 
-/// Ensure the Docker builder image exists, creating it if needed.
-fn ensure_docker_image(reporter: &Reporter) -> Result<()> {
-    let check = Command::new("docker")
-        .args(["image", "inspect", DOCKER_IMAGE])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| Error::Build(format!("Failed to run docker: {e}")))?;
-
-    if check.success() {
-        return Ok(());
-    }
-
-    reporter.status(&format!("Building Docker image {DOCKER_IMAGE}..."));
-
-    let dockerfile = "\
+const KERNEL_DOCKERFILE: &str = "\
 FROM --platform=linux/amd64 ubuntu:22.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
     make gcc g++ libc6-dev bc python3 python-is-python3 bison flex \
@@ -211,42 +206,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gawk cpio kmod ccache rsync file \
     && rm -rf /var/lib/apt/lists/*
 ";
-
-    let mut child = Command::new("docker")
-        .args([
-            "build",
-            "--platform",
-            "linux/amd64",
-            "-t",
-            DOCKER_IMAGE,
-            "-",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::Build(format!("Failed to spawn docker build: {e}")))?;
-
-    if let Some(ref mut stdin) = child.stdin {
-        stdin.write_all(dockerfile.as_bytes()).map_err(|e| {
-            Error::Build(format!("Failed to write Dockerfile to docker stdin: {e}"))
-        })?;
-    }
-    child.stdin.take();
-
-    let result = child
-        .wait_with_output()
-        .map_err(|e| Error::Build(format!("Failed to wait for docker build: {e}")))?;
-
-    if !result.status.success() {
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        return Err(Error::Build(format!(
-            "Failed to build Docker image {DOCKER_IMAGE}: {stderr}"
-        )));
-    }
-
-    Ok(())
-}
 
 /// Generate the bash build script that runs inside Docker.
 ///
@@ -263,12 +222,34 @@ fn generate_build_script(
 
     script.push_str("set -e\n");
 
+    // Merge stdout into stderr so make's progress output (CC, LD, etc.)
+    // flows through the progress bar. Without this, build progress goes
+    // to stdout (silently drained) and only warnings/errors reach stderr.
+    script.push_str("exec 1>&2\n");
+
     // ccache setup (persistent volume)
     script.push_str("export CCACHE_DIR=/ccache\n");
     script.push_str("export PATH=/usr/lib/ccache:$PATH\n");
 
     // Out-of-tree build: source is read-only, build artifacts in /build/out
     script.push_str("mkdir -p /build/out\n");
+
+    // Detect stale config state from a different project or kernel version.
+    // The persistent /build volume enables fast incremental builds, but
+    // auto.conf / auto.conf.cmd / autoconf.h from a prior config break
+    // syncconfig when the effective configuration changes. Hash the
+    // defconfig content + all fragment files to detect config changes.
+    let _ = writeln!(
+        script,
+        "_CFG_HASH=$(cat /mnt/kernel-src/configs/{defconfig} \\\n\
+         $(ls /mnt/fragments/*.config 2>/dev/null) \\\n\
+         2>/dev/null | md5sum | cut -d' ' -f1)\n\
+         _STORED=\"\"\n\
+         [ -f /build/out/.lf-cfg-hash ] && _STORED=$(cat /build/out/.lf-cfg-hash)\n\
+         if [ \"$_CFG_HASH\" != \"$_STORED\" ]; then\n\
+         rm -rf /build/out/include/config\n\
+         fi"
+    );
 
     // Common make flags
     let _ = writeln!(
@@ -291,6 +272,9 @@ fn generate_build_script(
         script.push('\n');
         script.push_str("eval $KMAKE olddefconfig\n");
     }
+
+    // Record config hash for next run's staleness check
+    script.push_str("echo \"$_CFG_HASH\" > /build/out/.lf-cfg-hash\n");
 
     // Build kernel + target DTB only
     let _ = writeln!(script, "eval $KMAKE -j$(nproc) zImage {dtb_name}");

@@ -1,0 +1,63 @@
+#!/sbin/openrc-run
+
+description="ADB daemon (hot-adds to running USB gadget)"
+
+depend() {
+    need usb_gadget
+    after usb_gadget
+}
+
+start() {
+    ebegin "Starting ADB daemon"
+
+    USB_GROUP=rockchip
+    CONFIGFS_DIR=/sys/kernel/config
+    USB_CONFIGFS_DIR=${CONFIGFS_DIR}/usb_gadget/${USB_GROUP}
+    USB_FUNCTIONS_DIR=${USB_CONFIGFS_DIR}/functions
+    USB_CONFIGS_DIR=${USB_CONFIGFS_DIR}/configs/b.1
+
+    # Create FunctionFS endpoint for ADB
+    mkdir -p ${USB_FUNCTIONS_DIR}/ffs.adb
+    mkdir -p /dev/usb-ffs/adb
+    mountpoint -q /dev/usb-ffs/adb || \
+        mount -o uid=2000,gid=2000 -t functionfs adb /dev/usb-ffs/adb
+
+    # Start adbd — it writes USB descriptors to ep0
+    start-stop-daemon --start --quiet --background \
+        --make-pidfile --pidfile /run/lf-adbd.pid \
+        --exec /usr/bin/adbd
+
+    # Wait for adbd to write descriptors (ep1 appears when ready)
+    tries=0
+    while [ ! -e /dev/usb-ffs/adb/ep1 ] && [ $tries -lt 20 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+
+    if [ ! -e /dev/usb-ffs/adb/ep1 ]; then
+        ewarn "adbd did not write descriptors, skipping ADB"
+        start-stop-daemon --stop --quiet --pidfile /run/lf-adbd.pid 2>/dev/null
+        umount /dev/usb-ffs/adb 2>/dev/null
+        eend 1
+        return 1
+    fi
+
+    # Hot-add ADB to running gadget: disconnect, link, reconnect
+    UDC=$(cat ${USB_CONFIGFS_DIR}/UDC 2>/dev/null)
+    echo "" > ${USB_CONFIGFS_DIR}/UDC 2>/dev/null
+
+    # Find next function slot
+    LAST=$(ls -d ${USB_CONFIGS_DIR}/f* 2>/dev/null | wc -l)
+    NEXT=$((LAST + 1))
+    ln -sf ${USB_FUNCTIONS_DIR}/ffs.adb ${USB_CONFIGS_DIR}/f${NEXT}
+
+    echo "${UDC}" > ${USB_CONFIGFS_DIR}/UDC
+
+    eend 0
+}
+
+stop() {
+    ebegin "Stopping ADB daemon"
+    start-stop-daemon --stop --quiet --pidfile /run/lf-adbd.pid 2>/dev/null
+    eend 0
+}

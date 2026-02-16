@@ -116,16 +116,13 @@ pub fn generate_env_txt(profile: &DeviceProfile, extra_vars: &[(String, String)]
 
     // Memory layout addresses — required by Rockchip U-Boot's FIT loader
     // (fit_image_fixup_alloc resolves placeholder addresses from these env vars).
-    match profile.soc {
-        crate::devices::SocType::RV1106 | crate::devices::SocType::RV1103 => {
-            lines.push("fdt_addr_r=0x00c00000".to_string());
-            lines.push("kernel_addr_r=0x00008000".to_string());
-            lines.push("kernel_addr_c=0x00808000".to_string());
-            lines.push("ramdisk_addr_r=0x0e000000".to_string());
-            lines.push("scriptaddr=0x00b00000".to_string());
-            lines.push("pxefile_addr_r=0x00c00000".to_string());
-        }
-    }
+    // Same for all RV1103/RV1106 SoCs (shared memory map).
+    lines.push("fdt_addr_r=0x00c00000".to_string());
+    lines.push("kernel_addr_r=0x00008000".to_string());
+    lines.push("kernel_addr_c=0x00808000".to_string());
+    lines.push("ramdisk_addr_r=0x0e000000".to_string());
+    lines.push("scriptaddr=0x00b00000".to_string());
+    lines.push("pxefile_addr_r=0x00c00000".to_string());
 
     // Add extra variables
     for (key, value) in extra_vars {
@@ -213,12 +210,12 @@ mod tests {
 
         // Must match reference firmware format exactly
         assert!(
-            env.contains("mtdparts=spi-nand0:256K(env),256K@256K(idblock),512K(uboot),256K(vnvm),4M(boot),30M(oem),10M(userdata),"),
+            env.contains("mtdparts=spi-nand0:256K(env),256K@256K(idblock),512K(uboot),4M(boot),30M(oem),10M(userdata),"),
             "mtdparts mismatch: {env}"
         );
         assert!(
             env.contains(
-                "sys_bootargs= ubi.mtd=7 root=ubi0:rootfs rootfstype=ubifs rk_dma_heap_cma=1M"
+                "sys_bootargs= ubi.mtd=6 root=ubi0:rootfs rootfstype=ubifs rk_dma_heap_cma=1M"
             ),
             "sys_bootargs mismatch: {env}"
         );

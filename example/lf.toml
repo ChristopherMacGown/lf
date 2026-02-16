@@ -1,0 +1,33 @@
+[project]
+name = "example"
+device = "pico-pro-max"
+# hostname = "example"
+# ip = "172.16.42.1"
+
+[sources]
+rkbin = "~/.cache/lf/rkbin"
+toolchain = "~/.cache/lf/luckfox-sdk/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf"
+uboot = "~/.cache/lf/luckfox-sdk/sysdrv/source/uboot/u-boot"
+kernel = "~/.cache/lf/luckfox-sdk/sysdrv/source/kernel"
+
+[kernel]
+# prebuilt = "prebuilt/boot.img"
+defconfig = "luckfox_rv1106_linux_defconfig"
+
+[uboot]
+# Built from sources.uboot by default (with rockusb always enabled).
+# prebuilt = "prebuilt/uboot.img"
+
+[rootfs.alpine]
+type = "alpine"
+version = "3.21"
+arch = "armv7"
+packages = ["openrc", "agetty", "dropbear", "unudhcpd", "mtd-utils-ubi"]
+init = "openrc"
+overlay = "overlay/"
+
+[[targets]]
+device = "pico-pro-max"
+rootfs = "alpine"
+
+[build]

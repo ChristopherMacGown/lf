@@ -1,0 +1,4 @@
+build/
+.lf-cache/
+*.img
+*.bin

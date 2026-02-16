@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use crate::error::{Error, Result};
 use crate::firmware::{Firmware, FirmwareEntry};
-use crate::reporter::{json_escape, Msg, Report, Reportable, Reporter};
 use crate::protocol::rockusb::{Device, FlashInfo, Loader};
+use crate::reporter::{Msg, Report, Reportable, Reporter, json_escape};
 
 /// Options controlling flash behaviour.
 pub struct FlashOptions {
@@ -54,7 +54,10 @@ impl Reportable for PlanEntry<'_> {
         Some(
             format!(
                 "{{\"event\":\"plan\",\"name\":\"{}\",\"offset\":{},\"sectors\":{},\"bytes\":{}}}",
-                json_escape(self.name), self.flash_offset, self.sectors, self.data_size
+                json_escape(self.name),
+                self.flash_offset,
+                self.sectors,
+                self.data_size
             )
             .into(),
         )
@@ -339,27 +342,44 @@ pub fn upgrade_firmware(
     opts: &FlashOptions,
     reporter: &Reporter,
 ) -> Result<()> {
-    // Wait for device to be ready (may take a moment after maskrom→loader transition)
+    // Wait for device to be ready. After maskrom→loader transition the SPI-NAND
+    // flash controller needs time to initialize (MTD probe + bad block table scan
+    // on 256 MB NAND can take 15-30 seconds).
+    const READY_ATTEMPTS: u32 = 30;
     let mut ready = false;
-    for attempt in 1..=10 {
+    for attempt in 1..=READY_ATTEMPTS {
         match dev.test_unit_ready() {
             Ok(true) => {
+                if attempt > 1 {
+                    reporter.report(Report::ProgressDone);
+                }
                 ready = true;
                 break;
             }
-            _ => {
-                if attempt < 10 {
-                    reporter.report(Report::Progress(&Msg(&format!(
-                        "Waiting for device to be ready (attempt {attempt}/10)..."
-                    ))));
-                }
-                std::thread::sleep(std::time::Duration::from_secs(1));
+            Ok(false) => {
+                reporter.report(Report::Progress(&Msg(&format!(
+                    "Waiting for flash controller (attempt {attempt}/{READY_ATTEMPTS})..."
+                ))));
+            }
+            Err(e) => {
+                reporter.verbose(&format!(
+                    "test_unit_ready attempt {attempt}: {e}"
+                ));
+                // Clear endpoint HALT in case a previous interrupted transfer
+                // left the bulk pipes stalled.
+                dev.clear_endpoints();
+                reporter.report(Report::Progress(&Msg(&format!(
+                    "Waiting for device (attempt {attempt}/{READY_ATTEMPTS})..."
+                ))));
             }
         }
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
     if !ready {
-        return Err(Error::Firmware(
-            "Device not ready after 10 attempts".to_string(),
+        return Err(Error::Device(
+            "Device not ready after 30s — flash controller may still be initializing. \
+             Retry, or check `lf device list` for device status."
+                .to_string(),
         ));
     }
 

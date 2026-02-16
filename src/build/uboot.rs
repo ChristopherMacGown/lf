@@ -4,7 +4,6 @@ use crate::devices::DeviceProfile;
 use crate::error::{Error, Result};
 use crate::reporter::Reporter;
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -69,8 +68,13 @@ pub fn build_uboot(
 
     let cross_compile = find_cross_compile(toolchain)?;
 
+    // Validate shell-interpolated parameters
+    super::shell_safe(&cross_compile)?;
+    super::shell_safe(profile.uboot_defconfig)?;
+    super::shell_safe(profile.uboot_medium_fragment)?;
+
     // Ensure Docker image exists
-    ensure_docker_image(reporter)?;
+    super::docker::ensure_image(DOCKER_IMAGE, UBOOT_DOCKERFILE, reporter)?;
 
     // Ensure output directory exists
     std::fs::create_dir_all(output_dir)
@@ -240,25 +244,9 @@ fn find_toolchain_in(search_root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Ensure the Docker builder image exists, creating it if needed.
-fn ensure_docker_image(reporter: &Reporter) -> Result<()> {
-    // Check if image already exists
-    let check = Command::new("docker")
-        .args(["image", "inspect", DOCKER_IMAGE])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| Error::Build(format!("Failed to run docker: {e}")))?;
-
-    if check.success() {
-        return Ok(());
-    }
-
-    reporter.status(&format!("Building Docker image {DOCKER_IMAGE}..."));
-
-    // Build the image — includes all host tools needed by U-Boot's
-    // make.sh, fit_nodes.sh, compress.sh, and Makefile.lib.
-    let dockerfile = "\
+/// Dockerfile for the U-Boot builder image — includes all host tools needed by
+/// make.sh, fit_nodes.sh, compress.sh, and Makefile.lib.
+const UBOOT_DOCKERFILE: &str = "\
 FROM --platform=linux/amd64 ubuntu:22.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
     make gcc libc6-dev bc python3 bison flex \
@@ -267,43 +255,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     lzma lz4 bzip2 xz-utils \
     && rm -rf /var/lib/apt/lists/*
 ";
-
-    let mut child = Command::new("docker")
-        .args([
-            "build",
-            "--platform",
-            "linux/amd64",
-            "-t",
-            DOCKER_IMAGE,
-            "-",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::Build(format!("Failed to spawn docker build: {e}")))?;
-
-    // Write Dockerfile to stdin, then drop to close the pipe
-    if let Some(ref mut stdin) = child.stdin {
-        stdin.write_all(dockerfile.as_bytes()).map_err(|e| {
-            Error::Build(format!("Failed to write Dockerfile to docker stdin: {e}"))
-        })?;
-    }
-    child.stdin.take(); // close stdin so docker reads EOF
-
-    let result = child
-        .wait_with_output()
-        .map_err(|e| Error::Build(format!("Failed to wait for docker build: {e}")))?;
-
-    if !result.status.success() {
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        return Err(Error::Build(format!(
-            "Failed to build Docker image {DOCKER_IMAGE}: {stderr}"
-        )));
-    }
-
-    Ok(())
-}
 
 /// Generate the bash build script that runs inside Docker.
 fn generate_build_script(profile: &DeviceProfile, cross_compile: &str) -> String {

@@ -7,5 +7,9 @@ edition = "2024"
 name = "lf-vendor"
 path = "src/main.rs"
 
+[[bin]]
+name = "lf-adbd"
+path = "src/main.rs"
+
 [dependencies]
 libc = "0.2"

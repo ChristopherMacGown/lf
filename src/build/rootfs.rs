@@ -13,13 +13,31 @@ const NAND_PAGE_SIZE: u32 = 2048;
 const NAND_ERASE_BLOCK_SIZE: u32 = 131_072; // 128 KB
 const NAND_LEB_SIZE: u32 = NAND_ERASE_BLOCK_SIZE - 2 * NAND_PAGE_SIZE; // 126_976
 
-/// Get max LEB count for rootfs partition based on device
+/// Compute max LEB count for rootfs from the device's partition layout and flash size.
+///
+/// Rootfs is always the last partition. Available space =
+/// `flash_size - rootfs_offset - 1 MB BBT reserve`, divided by LEB size.
 const fn get_rootfs_max_leb_count(profile: &DeviceProfile) -> u32 {
-    // From FIRMWARE_BUILD_SPEC Section 5.1
-    match profile.soc {
-        crate::devices::SocType::RV1106 => 1730, // ~209.5 MB
-        crate::devices::SocType::RV1103 => 698,  // ~84.5 MB
-    }
+    // Only SPI-NAND devices have a fixed flash size
+    let flash_bytes = match profile.flash_mb {
+        Some(mb) => mb * 1024 * 1024,
+        None => return 0, // SD Card — no fixed rootfs size
+    };
+
+    // Find rootfs partition offset (last partition)
+    let partitions = profile.partitions;
+    let rootfs_bytes_offset = if partitions.is_empty() {
+        0
+    } else {
+        // sector_offset is in 512-byte sectors
+        partitions[partitions.len() - 1].sector_offset * 512
+    };
+
+    // Reserve 1 MB at end of flash for bad block table
+    let reserve = 1024 * 1024;
+
+    let available = flash_bytes - rootfs_bytes_offset - reserve;
+    available / NAND_LEB_SIZE
 }
 
 /// Check if native mkfs.ubifs is available
@@ -268,13 +286,15 @@ mod tests {
     #[test]
     fn rootfs_max_leb_rv1106() {
         let dev = devices::get_device("pico-pro-max").expect("unwrap");
-        assert_eq!(get_rootfs_max_leb_count(dev), 1730);
+        // 256MB - rootfs offset (0x16800 sectors * 512) - 1MB reserve, / LEB size
+        assert_eq!(get_rootfs_max_leb_count(dev), 1734);
     }
 
     #[test]
     fn rootfs_max_leb_rv1103() {
         let dev = devices::get_device("pico-mini").expect("unwrap");
-        assert_eq!(get_rootfs_max_leb_count(dev), 698);
+        // 128MB - rootfs offset (0x14800 sectors * 512) - 1MB reserve, / LEB size
+        assert_eq!(get_rootfs_max_leb_count(dev), 710);
     }
 
     #[test]

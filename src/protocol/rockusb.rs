@@ -12,7 +12,8 @@ const TIMEOUT: Duration = Duration::from_millis(2000);
 const MAX_BULK_CHUNK: usize = 131_072; // 128 KB
 pub const MAX_LBA_SECTORS: u16 = 16384; // 8 MiB per raw command
 
-const CSW_SIGNATURE: u32 = u32::from_le_bytes(*b"USBS");
+// Rockchip uses big-endian for CSW signature (not little-endian per USB spec).
+const CSW_SIGNATURE: u32 = u32::from_be_bytes(*b"USBS");
 
 const FLAG_IN: u8 = 0x80;
 const FLAG_OUT: u8 = 0x00;
@@ -112,11 +113,9 @@ fn gen_cbw_tag() -> u32 {
 /// Build a 31-byte CBW. Rockchip-specific mixed endianness.
 ///
 /// Standard USB Mass Storage uses little-endian for all CBW/CSW fields,
-/// but Rockchip bootrom and loader use big-endian for the tag field and
-/// CDB address/size. The signature is written as raw ASCII bytes ("USBC")
-/// and matched via `CSW_SIGNATURE` which uses `from_le_bytes` paired with
-/// `from_be_bytes` in `parse_csw` — this is intentional and matches the
-/// Rockchip reference implementation (rkdeveloptool/RKComm.cpp).
+/// but Rockchip bootrom and loader use big-endian for the tag field,
+/// CDB address/size, and CSW signature. The data-transfer length field
+/// remains little-endian. Matches rkdeveloptool/RKComm.cpp.
 fn build_cbw(
     tag: u32,
     data_len: u32,
@@ -381,6 +380,18 @@ impl Device<Loader> {
         self.handle
             .claim_interface(0)
             .map_err(|e| Error::Device(format!("Failed to claim interface 0: {e}")))?;
+
+        // Clear any stale HALT condition on the bulk endpoints. A previous
+        // interrupted transfer (Ctrl+C, timeout, crash) can leave an endpoint
+        // stalled, causing all subsequent bulk transfers to fail until cleared.
+        let _ = self.handle.clear_halt(self.epin);
+        let _ = self.handle.clear_halt(self.epout);
+
+        // Drain stale data from the IN endpoint. An interrupted transfer may
+        // have left partial CSW bytes in the device's TX buffer — these shift
+        // subsequent reads and corrupt the CSW signature check.
+        self.flush_in_endpoint();
+
         Ok(())
     }
 
@@ -502,6 +513,30 @@ impl Device<Loader> {
         self.bulk_send(cbw)?;
         self.bulk_send(data)?;
         self.recv_csw(tag)
+    }
+
+    /// Clear HALT condition on both bulk endpoints and drain stale data.
+    /// Call this to recover from a stalled pipe (e.g. after an interrupted transfer).
+    pub fn clear_endpoints(&self) {
+        let _ = self.handle.clear_halt(self.epin);
+        let _ = self.handle.clear_halt(self.epout);
+        self.flush_in_endpoint();
+    }
+
+    /// Drain any stale data from the IN endpoint. An interrupted transfer
+    /// may have left partial response bytes queued, which shift subsequent
+    /// reads and corrupt framing (e.g. CSW signature mismatch).
+    fn flush_in_endpoint(&self) {
+        let mut buf = [0u8; 512];
+        loop {
+            match self
+                .handle
+                .read_bulk(self.epin, &mut buf, Duration::from_millis(100))
+            {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {} // discard stale data
+            }
+        }
     }
 
     // ── Commands ──

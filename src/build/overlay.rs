@@ -13,9 +13,10 @@ use std::path::Path;
 
 const FSTAB: &str = "\
 # /etc/fstab — embedded SPI-NAND (rootfs mounted by kernel via bootargs)
-proc            /proc   proc    defaults        0 0
-sysfs           /sys    sysfs   defaults        0 0
-devtmpfs        /dev    devtmpfs defaults       0 0
+proc            /proc           proc      defaults  0 0
+sysfs           /sys            sysfs     defaults  0 0
+devtmpfs        /dev            devtmpfs  defaults  0 0
+configfs        /sys/kernel/config configfs defaults 0 0
 ";
 
 const INITTAB: &str = "\
@@ -37,7 +38,9 @@ ttyFIQ0::respawn:/sbin/agetty --autologin root ttyFIQ0 vt100
 
 const SECURETTY: &str = "ttyFIQ0\n";
 
-const NETWORK_INTERFACES: &str = "\
+fn network_interfaces(ip: &str) -> String {
+    format!(
+        "\
 auto lo
 iface lo inet loopback
 
@@ -46,27 +49,110 @@ iface eth0 inet dhcp
 
 auto usb0
 iface usb0 inet static
-    address 172.16.42.1
+    address {ip}
     netmask 255.255.255.0
-";
+"
+    )
+}
 
-const INITD_USB_GADGET: &str = r#"#!/sbin/openrc-run
+/// Derive the DHCP client IP from the device IP by incrementing the last octet.
+fn client_ip(device_ip: &str) -> String {
+    let parts: Vec<&str> = device_ip.rsplitn(2, '.').collect();
+    if parts.len() == 2 {
+        let last: u8 = parts[0].parse().unwrap_or(1);
+        format!("{}.{}", parts[1], last.wrapping_add(1))
+    } else {
+        format!("{device_ip}.2")
+    }
+}
 
-start() {
+fn initd_usb_gadget(ip: &str) -> String {
+    let client = client_ip(ip);
+    format!(
+        r#"#!/sbin/openrc-run
+
+start() {{
     ebegin "Starting USB RNDIS Driver"
     /usr/bin/usb_gadget start || true
     /sbin/ifdown usb0 # for some reason this is needed, else the interface is up but have no IP???
     /sbin/ifup usb0
-    /sbin/start-stop-daemon -S -b -m --pidfile /run/unudhcpd.pid -- /usr/bin/unudhcpd -i usb0 -s 172.16.42.1 -c 172.16.42.2
+    /sbin/start-stop-daemon -S -b -m --pidfile /run/unudhcpd.pid -- /usr/bin/unudhcpd -i usb0 -s {ip} -c {client}
     eend
-}
+}}
 
-stop() {
+stop() {{
     ebegin "Stopping USB RNDIS Driver"
     /sbin/start-stop-daemon -K --pidfile /run/unudhcpd.pid
     /sbin/ifdown usb0
     /usr/bin/usb_gadget stop || true
     eend
+}}
+"#
+    )
+}
+
+const INITD_LF_ADBD: &str = r#"#!/sbin/openrc-run
+
+description="ADB daemon (hot-adds to running USB gadget)"
+
+depend() {
+    need usb_gadget
+    after usb_gadget
+}
+
+start() {
+    ebegin "Starting ADB daemon"
+
+    USB_GROUP=rockchip
+    CONFIGFS_DIR=/sys/kernel/config
+    USB_CONFIGFS_DIR=${CONFIGFS_DIR}/usb_gadget/${USB_GROUP}
+    USB_FUNCTIONS_DIR=${USB_CONFIGFS_DIR}/functions
+    USB_CONFIGS_DIR=${USB_CONFIGFS_DIR}/configs/b.1
+
+    # Create FunctionFS endpoint for ADB
+    mkdir -p ${USB_FUNCTIONS_DIR}/ffs.adb
+    mkdir -p /dev/usb-ffs/adb
+    mountpoint -q /dev/usb-ffs/adb || \
+        mount -o uid=2000,gid=2000 -t functionfs adb /dev/usb-ffs/adb
+
+    # Start adbd — it writes USB descriptors to ep0
+    start-stop-daemon --start --quiet --background \
+        --make-pidfile --pidfile /run/lf-adbd.pid \
+        --exec /usr/bin/adbd
+
+    # Wait for adbd to write descriptors (ep1 appears when ready)
+    tries=0
+    while [ ! -e /dev/usb-ffs/adb/ep1 ] && [ $tries -lt 20 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+
+    if [ ! -e /dev/usb-ffs/adb/ep1 ]; then
+        ewarn "adbd did not write descriptors, skipping ADB"
+        start-stop-daemon --stop --quiet --pidfile /run/lf-adbd.pid 2>/dev/null
+        umount /dev/usb-ffs/adb 2>/dev/null
+        eend 1
+        return 1
+    fi
+
+    # Hot-add ADB to running gadget: disconnect, link, reconnect
+    UDC=$(cat ${USB_CONFIGFS_DIR}/UDC 2>/dev/null)
+    echo "" > ${USB_CONFIGFS_DIR}/UDC 2>/dev/null
+
+    # Find next function slot
+    LAST=$(ls -d ${USB_CONFIGS_DIR}/f* 2>/dev/null | wc -l)
+    NEXT=$((LAST + 1))
+    ln -sf ${USB_FUNCTIONS_DIR}/ffs.adb ${USB_CONFIGS_DIR}/f${NEXT}
+
+    echo "${UDC}" > ${USB_CONFIGFS_DIR}/UDC
+
+    eend 0
+}
+
+stop() {
+    ebegin "Stopping ADB daemon"
+    start-stop-daemon --stop --quiet --pidfile /run/lf-adbd.pid 2>/dev/null
+    eend 0
 }
 "#;
 
@@ -84,7 +170,7 @@ const USR_BIN_USB_GADGET: &str = r#"#!/bin/ash
 . /etc/profile
 
 UMS_EN=off
-ADB_EN=on
+ADB_EN=off
 MTP_EN=off
 NTB_EN=off
 ACM_EN=off
@@ -150,7 +236,7 @@ configfs_init()
         echo "Debug: configfs_init"
         mkdir /dev/usb-ffs
 
-        # mount -t configfs none ${CONFIGFS_DIR}
+        mountpoint -q ${CONFIGFS_DIR} || mount -t configfs none ${CONFIGFS_DIR}
         mkdir ${USB_CONFIGFS_DIR} -m 0770
         echo 0x2207 > ${USB_CONFIGFS_DIR}/idVendor
         echo 0x0310 > ${USB_CONFIGFS_DIR}/bcdDevice
@@ -492,8 +578,12 @@ fn generate_link_mount(device: &DeviceProfile) -> String {
     let mut mount_lines = String::new();
     for part in device.partitions {
         match part.name {
-            "oem" => { let _ = writeln!(mount_lines, "mount_part oem /oem {fstype} ;"); }
-            "userdata" => { let _ = writeln!(mount_lines, "mount_part userdata /userdata {fstype} ;"); }
+            "oem" => {
+                let _ = writeln!(mount_lines, "mount_part oem /oem {fstype} ;");
+            }
+            "userdata" => {
+                let _ = writeln!(mount_lines, "mount_part userdata /userdata {fstype} ;");
+            }
             _ => {}
         }
     }
@@ -664,18 +754,26 @@ struct OverlayFile {
     executable: bool,
 }
 
+/// Default USB network IP address for the device.
+pub const DEFAULT_IP: &str = "172.16.42.1";
+
 /// Write all overlay files into `overlay_dir`, generating `link_mount` for the given device.
+///
+/// If `helper_bin` is provided, it is written as `usr/bin/adbd` (the cross-compiled
+/// `lf-device-helper` multi-call binary).
 pub fn write_overlay(
     overlay_dir: &Path,
-    project_name: &str,
+    hostname: &str,
+    ip: &str,
     device: &DeviceProfile,
+    helper_bin: Option<&[u8]>,
 ) -> io::Result<()> {
-    let hostname = format!("{project_name}\n");
+    let hostname_content = format!("{hostname}\n");
 
     let files = [
         OverlayFile {
             path: "etc/hostname",
-            content: hostname,
+            content: hostname_content,
             executable: false,
         },
         OverlayFile {
@@ -695,12 +793,17 @@ pub fn write_overlay(
         },
         OverlayFile {
             path: "etc/network/interfaces",
-            content: NETWORK_INTERFACES.to_string(),
+            content: network_interfaces(ip),
             executable: false,
         },
         OverlayFile {
             path: "etc/init.d/usb_gadget",
-            content: INITD_USB_GADGET.to_string(),
+            content: initd_usb_gadget(ip),
+            executable: true,
+        },
+        OverlayFile {
+            path: "etc/init.d/lf_adbd",
+            content: INITD_LF_ADBD.to_string(),
             executable: true,
         },
         OverlayFile {
@@ -734,6 +837,43 @@ pub fn write_overlay(
         }
     }
 
+    // Write cross-compiled helper binary as /usr/bin/adbd (multi-call: adbd + lf-vendor)
+    if let Some(bin) = helper_bin {
+        let dest = overlay_dir.join("usr/bin/adbd");
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, bin)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+
+    // Register init scripts with OpenRC runlevels so they actually start.
+    let runlevel_symlinks: &[(&str, &str)] = &[
+        ("etc/runlevels/boot/syslog", "/etc/init.d/syslog"),
+        ("etc/runlevels/default/link_mount", "/etc/init.d/link_mount"),
+        ("etc/runlevels/default/networking", "/etc/init.d/networking"),
+        ("etc/runlevels/default/usb_gadget", "/etc/init.d/usb_gadget"),
+        ("etc/runlevels/default/lf_adbd", "/etc/init.d/lf_adbd"),
+        ("etc/runlevels/default/dropbear", "/etc/init.d/dropbear"),
+    ];
+
+    for &(path, target) in runlevel_symlinks {
+        let dest = overlay_dir.join(path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Remove existing symlink/file so we can recreate it
+        let _ = fs::remove_file(&dest);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, &dest)?;
+        #[cfg(not(unix))]
+        fs::write(&dest, target)?;
+    }
+
     Ok(())
 }
 
@@ -752,7 +892,7 @@ mod tests {
 
         assert!(script.contains("bootmedium=spi_nand"));
         assert!(script.contains("ln -sf /dev/mtd0 env"));
-        assert!(script.contains("ln -sf /dev/mtd7 rootfs"));
+        assert!(script.contains("ln -sf /dev/mtd6 rootfs"));
         assert!(script.contains("mount_part oem /oem ubifs"));
         assert!(script.contains("mount_part userdata /userdata ubifs"));
         // Should not contain mmcblk references
@@ -793,7 +933,7 @@ mod tests {
         let overlay_dir = dir.path().join("overlay");
         let dev = devices::get_device("pico-pro-max").expect("known device");
 
-        write_overlay(&overlay_dir, "test-project", dev).expect("write_overlay");
+        write_overlay(&overlay_dir, "test-project", DEFAULT_IP, dev, None).expect("write_overlay");
 
         // Check all expected files exist
         assert!(overlay_dir.join("etc/hostname").exists());
@@ -805,6 +945,25 @@ mod tests {
         assert!(overlay_dir.join("etc/init.d/link_mount").exists());
         assert!(overlay_dir.join("usr/bin/usb_gadget").exists());
         assert!(overlay_dir.join("usr/bin/link_mount").exists());
+
+        // OpenRC runlevel symlinks must exist (targets are device-absolute paths,
+        // so use symlink_metadata — .exists() would follow the dangling link).
+        assert!(overlay_dir
+            .join("etc/runlevels/boot/syslog")
+            .symlink_metadata()
+            .is_ok());
+        assert!(overlay_dir
+            .join("etc/runlevels/default/link_mount")
+            .symlink_metadata()
+            .is_ok());
+        assert!(overlay_dir
+            .join("etc/runlevels/default/networking")
+            .symlink_metadata()
+            .is_ok());
+        assert!(overlay_dir
+            .join("etc/runlevels/default/usb_gadget")
+            .symlink_metadata()
+            .is_ok());
 
         // adbd should NOT be present
         assert!(!overlay_dir.join("usr/bin/adbd").exists());
@@ -823,7 +982,7 @@ mod tests {
         let overlay_dir = dir.path().join("overlay");
         let dev = devices::get_device("pico-pro-max").expect("known device");
 
-        write_overlay(&overlay_dir, "test-project", dev).expect("write_overlay");
+        write_overlay(&overlay_dir, "test-project", DEFAULT_IP, dev, None).expect("write_overlay");
 
         let executable_files = [
             "etc/init.d/usb_gadget",

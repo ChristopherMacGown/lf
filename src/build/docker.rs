@@ -5,9 +5,56 @@ use crate::project::RootfsConfig;
 use crate::reporter::Reporter;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
+
+/// Ensure a Docker builder image exists, creating it from the given Dockerfile if needed.
+///
+/// Checks `docker image inspect <name>`; on miss, pipes `dockerfile` to `docker build --stdin`.
+pub fn ensure_image(name: &str, dockerfile: &str, reporter: &Reporter) -> Result<()> {
+    let check = Command::new("docker")
+        .args(["image", "inspect", name])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| Error::Build(format!("Failed to run docker: {e}")))?;
+
+    if check.success() {
+        return Ok(());
+    }
+
+    reporter.status(&format!("Building Docker image {name}..."));
+
+    let mut child = Command::new("docker")
+        .args(["build", "--platform", "linux/amd64", "-t", name, "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| Error::Build(format!("Failed to spawn docker build: {e}")))?;
+
+    if let Some(ref mut stdin) = child.stdin {
+        stdin.write_all(dockerfile.as_bytes()).map_err(|e| {
+            Error::Build(format!("Failed to write Dockerfile to docker stdin: {e}"))
+        })?;
+    }
+    child.stdin.take();
+
+    let result = child
+        .wait_with_output()
+        .map_err(|e| Error::Build(format!("Failed to wait for docker build: {e}")))?;
+
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        return Err(Error::Build(format!(
+            "Failed to build Docker image {name}: {stderr}"
+        )));
+    }
+
+    Ok(())
+}
 
 /// Generate Dockerfile for Alpine-based rootfs
 fn generate_alpine_dockerfile(

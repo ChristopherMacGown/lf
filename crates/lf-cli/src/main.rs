@@ -39,13 +39,31 @@ fn die_err(e: &error::Error) -> ! {
     std::process::exit(e.exit_code())
 }
 
+/// Find the project root and load its config, or die with a helpful message.
+fn load_project() -> (PathBuf, lf::project::ProjectConfig) {
+    let root = project::find_project_root().unwrap_or_else(|| {
+        die(
+            &"Could not find lf.toml. Run 'lf init' to create a new project.",
+            2,
+        )
+    });
+    let config_path = root.join("lf.toml");
+    let config = match project::load_config(&config_path) {
+        Ok(cfg) => cfg,
+        Err(e) => die_err(&e),
+    };
+    (root, config)
+}
+
 /// Print "Unknown device" with available profiles and exit.
-fn die_unknown_device(name: &str) -> ! {
+fn die_unknown_device(name: &str, reporter: &Reporter) -> ! {
+    use std::fmt::Write as _;
     eprintln!("Unknown device: {name}");
-    eprintln!("Available devices:");
+    let mut buf = String::from("Available devices:\n");
     for d in devices::list_devices() {
-        eprintln!("  {d}");
+        let _ = writeln!(buf, "  {d}");
     }
+    reporter.status(buf.trim_end());
     std::process::exit(2)
 }
 
@@ -94,9 +112,14 @@ struct DeviceHwInfoJson {
 /// Resolve an output file path with project-aware defaults.
 ///
 /// - If `explicit` is `Some`, returns it as-is.
-/// - If in a project (lf.toml found), returns `<project_root>/build/<device>/<filename>`.
-/// - Otherwise, returns `<filename>` (CWD).
-fn resolve_build_output(
+/// - If in a project (lf.toml found), resolves device from hint / config / single target
+///   and returns `<project_root>/build/<device>/<filename>`.
+/// - Otherwise, returns `<default_filename>` (CWD).
+///
+/// Placeholder in output path templates, replaced by the resolved device name.
+const DEVICE_PLACEHOLDER: &str = "$DEVICE";
+
+fn resolve_output(
     explicit: Option<&str>,
     default_filename: &str,
     device_hint: Option<&str>,
@@ -106,7 +129,6 @@ fn resolve_build_output(
     }
 
     if let Some(project_root) = project::find_project_root() {
-        // Resolve device: explicit hint, project.device, or single target
         let device = device_hint.map(str::to_string).or_else(|| {
             let config_path = project_root.join("lf.toml");
             let config = project::load_config(&config_path).ok()?;
@@ -119,8 +141,7 @@ fn resolve_build_output(
         if let Some(device) = device {
             let path = project_root
                 .join("build")
-                .join(&device)
-                .join(default_filename);
+                .join(default_filename.replace(DEVICE_PLACEHOLDER, &device));
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -128,37 +149,9 @@ fn resolve_build_output(
         }
     }
 
-    default_filename.to_string()
-}
-
-/// Resolve output path for `fw pack` — uses `build/<device>-update.img` format.
-fn resolve_pack_output(explicit: Option<&str>, device_hint: Option<&str>) -> String {
-    if let Some(path) = explicit {
-        return path.to_string();
-    }
-
-    if let Some(project_root) = project::find_project_root() {
-        let device = device_hint.map(str::to_string).or_else(|| {
-            let config_path = project_root.join("lf.toml");
-            let config = project::load_config(&config_path).ok()?;
-            config
-                .project
-                .device
-                .or_else(|| (config.targets.len() == 1).then(|| config.targets[0].device.clone()))
-        });
-
-        if let Some(device) = device {
-            let path = project_root
-                .join("build")
-                .join(format!("{device}-update.img"));
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            return path.display().to_string();
-        }
-    }
-
-    "update.img".to_string()
+    default_filename
+        .replace(DEVICE_PLACEHOLDER, "unknown")
+        .to_string()
 }
 
 fn cmd_device_list(reporter: &Reporter) {
@@ -357,8 +350,8 @@ fn cmd_build_pack(
     let output_path = Path::new(output);
 
     // Load device profile if provided
-    let device_profile =
-        device_name.and_then(|name| devices::get_device(name).or_else(|| die_unknown_device(name)));
+    let device_profile = device_name
+        .and_then(|name| devices::get_device(name).or_else(|| die_unknown_device(name, reporter)));
 
     // Determine model, chip type, and partition offsets
     let model = model_opt
@@ -456,7 +449,7 @@ fn cmd_build_loader(
                 );
             };
             let Some(profile) = devices::get_device(name) else {
-                die_unknown_device(name);
+                die_unknown_device(name, reporter);
             };
             reporter.status(&format!("Building download.bin for profile {name}"));
             (
@@ -487,7 +480,7 @@ fn cmd_build_loader(
             });
 
             let Some(profile) = devices::get_device(device_name) else {
-                die_unknown_device(device_name);
+                die_unknown_device(device_name, reporter);
             };
 
             let base =
@@ -540,7 +533,7 @@ fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String], rep
     let output_path = Path::new(output);
 
     let Some(device) = devices::get_device(device_name) else {
-        die_unknown_device(device_name);
+        die_unknown_device(device_name, reporter);
     };
 
     // Parse extra variables
@@ -577,17 +570,7 @@ fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String], rep
 }
 
 fn cmd_build_kernel(output_dir: Option<&str>, reporter: &Reporter) {
-    let Some(project_root) = project::find_project_root() else {
-        die(
-            &"Could not find lf.toml. Run 'lf init' to create a new project.",
-            2,
-        );
-    };
-    let config_path = project_root.join("lf.toml");
-    let config = match project::load_config(&config_path) {
-        Ok(cfg) => cfg,
-        Err(e) => die_err(&e),
-    };
+    let (project_root, config) = load_project();
 
     let device_name = config.project.device.as_deref().unwrap_or_else(|| {
         if config.targets.len() == 1 {
@@ -600,7 +583,7 @@ fn cmd_build_kernel(output_dir: Option<&str>, reporter: &Reporter) {
         }
     });
     let Some(profile) = devices::get_device(device_name) else {
-        die_unknown_device(device_name);
+        die_unknown_device(device_name, reporter);
     };
 
     let kernel_config = config.kernel.as_ref().unwrap_or_else(|| {
@@ -620,13 +603,11 @@ fn cmd_build_kernel(output_dir: Option<&str>, reporter: &Reporter) {
         });
 
     let rkbin = project_root.join(&config.sources.rkbin);
-    let toolchain = match build::uboot::discover_toolchain(
-        config.sources.toolchain.as_deref(),
-        &rkbin,
-    ) {
-        Ok(tc) => tc,
-        Err(e) => die_err(&e),
-    };
+    let toolchain =
+        match build::uboot::discover_toolchain(config.sources.toolchain.as_deref(), &rkbin) {
+            Ok(tc) => tc,
+            Err(e) => die_err(&e),
+        };
 
     let out_dir = output_dir.map_or_else(
         || project_root.join("build").join(device_name),
@@ -674,22 +655,10 @@ fn cmd_build_project(
     output_override: Option<&str>,
     reporter: &Reporter,
 ) {
-    // Find project root
-    let Some(project_root) = project::find_project_root() else {
-        die(
-            &"Could not find lf.toml. Run 'lf init' to create a new project.",
-            2,
-        );
-    };
+    // Find project root and load config
+    let (project_root, config) = load_project();
 
     reporter.verbose(&format!("Project root: {}", project_root.display()));
-
-    // Load configuration
-    let config_path = project_root.join("lf.toml");
-    let config = match project::load_config(&config_path) {
-        Ok(cfg) => cfg,
-        Err(e) => die_err(&e),
-    };
 
     // Check that configured sources exist
     let missing = sources::check_sources(&config.sources);
@@ -722,7 +691,7 @@ fn cmd_build_project(
     }
 
     // Get build configuration
-    let build_config = config.build;
+    let build_config = &config.build;
     let build_dir = project_root.join(
         build_config
             .build_dir
@@ -750,7 +719,7 @@ fn cmd_build_project(
 
         // Get device profile
         let Some(device_profile) = devices::get_device(&target.device) else {
-            die_unknown_device(&target.device);
+            die_unknown_device(&target.device, reporter);
         };
 
         // Determine rootfs config
@@ -771,333 +740,393 @@ fn cmd_build_project(
             die(&format!("Failed to create build directory: {e}"), 1);
         }
 
-        // ── Step 1: Build rootfs ──
-        reporter.status(&format!(
-            "[1/4] Building rootfs ({})...",
-            rootfs_config.rootfs_type
-        ));
-        let rootfs_tarball = target_build_dir.join("rootfs.tar.gz");
-        let rootfs_img = target_build_dir.join("rootfs.img");
-
-        let cache_dir = std::env::var("HOME").map_or_else(
-            |_| PathBuf::from("/tmp/lf-cache/docker"),
-            |h| PathBuf::from(h).join(".cache/lf/docker"),
-        );
-
-        if let Err(e) = build::docker::build_rootfs_docker(
+        build_target_rootfs(
             rootfs_config,
             &project_root,
-            &rootfs_tarball,
-            &cache_dir,
-            reporter,
-        ) {
-            die_err(&e);
-        }
-
-        if device_profile.boot_medium == devices::BootMedium::SpiNand {
-            reporter.verbose("Converting to UBI format...");
-            if let Err(e) = rootfs::build_rootfs_img(&rootfs_tarball, &rootfs_img, device_profile, reporter) {
-                die_err(&e);
-            }
-        } else {
-            reporter.verbose("Note: SD Card rootfs requires ext4 formatting (not yet implemented)");
-            reporter.verbose(&format!(
-                "      Using tarball: {}",
-                rootfs_tarball.display()
-            ));
-        }
-
-        let rootfs_size = std::fs::metadata(&rootfs_tarball)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        reporter.status(&format!(
-            "  Rootfs built ({})",
-            format_byte_size(rootfs_size)
-        ));
-
-        // ── Step 2: Build U-Boot ──
-        reporter.status("[2/4] Building U-Boot...");
-        let uboot_dir = target_build_dir.join("uboot");
-        if let Some(ref uboot_config) = config.uboot {
-            if let Some(ref prebuilt) = uboot_config.prebuilt {
-                // Use prebuilt — copy to build dir
-                let prebuilt_path = project_root.join(prebuilt);
-                reporter.verbose(&format!(
-                    "  Using prebuilt U-Boot: {}",
-                    prebuilt_path.display()
-                ));
-                reporter
-                    .status("  Warning: rockusb support cannot be guaranteed with prebuilt images");
-                if let Err(e) = std::fs::create_dir_all(&uboot_dir) {
-                    die(&format!("Failed to create uboot build dir: {e}"), 1);
-                }
-                if let Err(e) = std::fs::copy(&prebuilt_path, uboot_dir.join("uboot.img")) {
-                    die(&format!("Failed to copy prebuilt uboot.img: {e}"), 1);
-                }
-                reporter.status("  U-Boot copied (prebuilt)");
-            } else {
-                // Build from source: explicit path or sources.uboot fallback
-                let uboot_src = uboot_config
-                    .path
-                    .as_ref()
-                    .map(|p| project_root.join(p))
-                    .or_else(|| config.sources.uboot.clone());
-
-                let Some(uboot_src) = uboot_src else {
-                    reporter
-                        .status("  U-Boot skipped (set sources.uboot or [uboot].path in lf.toml)");
-                    continue;
-                };
-
-                // Skip rebuild if outputs already exist
-                if uboot_dir.join("uboot.img").exists() {
-                    reporter.status("  U-Boot already built (use --clean to rebuild)");
-                } else {
-                    let rkbin = project_root.join(&config.sources.rkbin);
-                    let toolchain = match build::uboot::discover_toolchain(
-                        config.sources.toolchain.as_deref(),
-                        &rkbin,
-                    ) {
-                        Ok(tc) => tc,
-                        Err(e) => die_err(&e),
-                    };
-
-                    reporter.verbose(&format!("  Source:    {}", uboot_src.display()));
-                    reporter.verbose(&format!("  Toolchain: {}", toolchain.display()));
-                    reporter.verbose(&format!("  Defconfig: {}", device_profile.uboot_defconfig));
-                    reporter.verbose(&format!(
-                        "  Medium:    {}",
-                        device_profile.uboot_medium_fragment
-                    ));
-                    reporter.verbose("  Rockusb:   always enabled");
-
-                    match build::uboot::build_uboot(
-                        &uboot_src,
-                        &rkbin,
-                        &toolchain,
-                        device_profile,
-                        &uboot_dir,
-                        reporter,
-                    ) {
-                        Ok(out) => {
-                            reporter.verbose(&format!("  Output: {}", out.uboot_img.display()));
-                            if out.idblock_img.is_some() {
-                                reporter.verbose("  Idblock: built with compiled SPL");
-                            }
-                            reporter.status("  U-Boot compiled");
-                        }
-                        Err(e) => die_err(&e),
-                    }
-                }
-            }
-        } else {
-            reporter.status("  U-Boot skipped (no [uboot] in lf.toml)");
-        }
-
-        // ── Step 3: Build kernel + FIT image ──
-        reporter.status("[3/4] Building kernel...");
-        let boot_img_path = target_build_dir.join("boot.img");
-
-        if let Some(ref kernel_config) = config.kernel {
-            if let Some(ref prebuilt) = kernel_config.prebuilt {
-                // Use prebuilt boot.img
-                let prebuilt_path = project_root.join(prebuilt);
-                reporter.verbose(&format!(
-                    "  Using prebuilt boot.img: {}",
-                    prebuilt_path.display()
-                ));
-                if let Err(e) = std::fs::copy(&prebuilt_path, &boot_img_path) {
-                    die(&format!("Failed to copy prebuilt boot.img: {e}"), 1);
-                }
-                reporter.status("  Kernel copied (prebuilt)");
-            } else if boot_img_path.exists() {
-                reporter.status("  Kernel already built (use --clean to rebuild)");
-            } else {
-                // Build from source: explicit path, or sources.kernel fallback
-                let kernel_src = kernel_config
-                    .path
-                    .as_ref()
-                    .map(|p| project_root.join(p))
-                    .or_else(|| config.sources.kernel.clone());
-
-                if let Some(kernel_src) = kernel_src {
-                    let rkbin = project_root.join(&config.sources.rkbin);
-                    let toolchain = match build::uboot::discover_toolchain(
-                        config.sources.toolchain.as_deref(),
-                        &rkbin,
-                    ) {
-                        Ok(tc) => tc,
-                        Err(e) => die_err(&e),
-                    };
-
-                    let defconfig = kernel_config.defconfig.as_deref();
-                    let dtb_override = kernel_config.dtb.as_deref();
-
-                    // Resolve config fragments relative to project root
-                    let fragments: Vec<PathBuf> = kernel_config
-                        .config_fragments
-                        .iter()
-                        .map(|f| project_root.join(f))
-                        .collect();
-
-                    reporter.verbose(&format!("  Source:    {}", kernel_src.display()));
-                    reporter.verbose(&format!("  Toolchain: {}", toolchain.display()));
-                    if let Some(dc) = defconfig {
-                        reporter.verbose(&format!("  Defconfig: {dc}"));
-                    }
-
-                    match build::kernel::build_kernel(
-                        &kernel_src,
-                        &toolchain,
-                        device_profile,
-                        defconfig,
-                        &fragments,
-                        dtb_override,
-                        &target_build_dir,
-                        reporter,
-                    ) {
-                        Ok(out) => {
-                            reporter.verbose(&format!("  Output: {}", out.boot_img.display()));
-                            reporter.status("  Kernel compiled + FIT packaged");
-                        }
-                        Err(e) => die_err(&e),
-                    }
-                } else {
-                    reporter.status(
-                        "  Kernel skipped (set [kernel].path or sources.kernel in lf.toml)",
-                    );
-                }
-            }
-        } else {
-            reporter.status("  Kernel skipped (no [kernel] in lf.toml)");
-        }
-
-        // ── Step 4: Build firmware package ──
-        reporter.status("[4/4] Packaging firmware...");
-
-        // 4a. Build download.bin (boot loader) and idblock.img
-        let rkbin_base = project_root.join(&config.sources.rkbin);
-        let rkboot_config = loader::rkboot_config_from_profile(device_profile);
-        let download_data = match loader::build_download_bin(&rkboot_config, &rkbin_base) {
-            Ok(data) => data,
-            Err(e) => die_err(&e),
-        };
-        let download_path = target_build_dir.join("download.bin");
-        if let Err(e) = std::fs::write(&download_path, &download_data) {
-            die(&format!("Failed to write download.bin: {e}"), 1);
-        }
-        reporter.verbose(&format!("  download.bin: {} bytes", download_data.len()));
-
-        // Build idblock.img (RKNS new IDB format — written to flash for SoC ROM boot).
-        // The Docker U-Boot build produces this via `make.sh --spl` (compiled SPL).
-        // Fall back to rkbin pre-built blobs if Docker didn't produce one.
-        let idblock_dir = target_build_dir.join("uboot");
-        if let Err(e) = std::fs::create_dir_all(&idblock_dir) {
-            die(&format!("Failed to create uboot dir: {e}"), 1);
-        }
-        let idblock_path = idblock_dir.join("idblock.img");
-        if idblock_path.exists() {
-            reporter.verbose("  idblock.img already built (use --clean to rebuild)");
-        } else {
-            reporter.verbose("  Building idblock.img from rkbin pre-built SPL (fallback)");
-            let idblock_data = match loader::build_idblock(device_profile, &rkbin_base, None) {
-                Ok(data) => data,
-                Err(e) => die_err(&e),
-            };
-            if let Err(e) = std::fs::write(&idblock_path, &idblock_data) {
-                die(&format!("Failed to write idblock.img: {e}"), 1);
-            }
-            reporter.verbose(&format!(
-                "  idblock.img: {} bytes (rkbin fallback)",
-                idblock_data.len()
-            ));
-        }
-
-        // 4b. Build env.img
-        let extra_vars: Vec<(String, String)> = config
-            .env
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let env_txt = env::generate_env_txt(device_profile, &extra_vars);
-        let env_size = match device_profile.boot_medium {
-            devices::BootMedium::SpiNand => 256 * 1024,
-            devices::BootMedium::SdCard => 32 * 1024,
-        };
-        let env_img_path = target_build_dir.join("env.img");
-        if let Err(e) = env::build_env_img(&env_txt, &env_img_path, env_size) {
-            die_err(&e);
-        }
-        reporter.verbose(&format!("  env.img: {env_size} bytes"));
-
-        // 4c. Write package-file
-        let mut pkg_lines = Vec::new();
-        pkg_lines.push("package-file\tpackage-file".to_string());
-        pkg_lines.push("bootloader\tdownload.bin".to_string());
-        pkg_lines.push("env\tenv.img".to_string());
-
-        // Conditional entries — only include files that exist
-        let conditional_entries: &[(&str, &str)] = &[
-            ("idblock", "uboot/idblock.img"),
-            ("uboot", "uboot/uboot.img"),
-            ("boot", "boot.img"),
-            ("rootfs", "rootfs.img"),
-            ("oem", "oem.img"),
-            ("userdata", "userdata.img"),
-        ];
-        for &(name, path) in conditional_entries {
-            if target_build_dir.join(path).exists() {
-                pkg_lines.push(format!("{name}\t{path}"));
-            } else if name == "rootfs" && device_profile.boot_medium == devices::BootMedium::SpiNand
-            {
-                reporter.status(&format!(
-                    "  Warning: {path} not found, firmware will be incomplete"
-                ));
-            }
-        }
-
-        let pkg_content = pkg_lines.join("\n") + "\n";
-        let pkg_file_path = target_build_dir.join("package-file");
-        if let Err(e) = std::fs::write(&pkg_file_path, &pkg_content) {
-            die(&format!("Failed to write package-file: {e}"), 1);
-        }
-
-        // 4d. Build firmware image
-        let model = build_config.model.as_deref().unwrap_or(device_profile.name);
-        let manufacturer = build_config.manufacturer.as_deref().unwrap_or("Luckfox");
-        let partition_offsets = devices::partition_map(device_profile);
-
-        let fw_output = output_override.map_or_else(
-            || build_dir.join(format!("{}-update.img", target.device)),
-            PathBuf::from,
-        );
-        reporter.verbose(&format!("  Model: {model}"));
-        reporter.verbose(&format!("  Manufacturer: {manufacturer}"));
-
-        let fw_data = match build::build_firmware_from_package(
-            &pkg_file_path,
+            device_profile,
             &target_build_dir,
-            model,
-            manufacturer,
-            devices::rkfw_chip_type(device_profile),
-            Some(&partition_offsets),
-        ) {
-            Ok(data) => data,
-            Err(e) => die_err(&e),
-        };
-
-        if let Err(e) = build::write_file(&fw_output, &fw_data) {
-            die_err(&error::Error::from(e));
-        }
-
-        reporter.status(&format!(
-            "  Firmware: {} ({})",
-            fw_output.display(),
-            format_byte_size(fw_data.len() as u64)
-        ));
+            reporter,
+        );
+        build_target_uboot(
+            &config,
+            &project_root,
+            device_profile,
+            &target_build_dir,
+            reporter,
+        );
+        build_target_kernel(
+            &config,
+            &project_root,
+            device_profile,
+            &target_build_dir,
+            reporter,
+        );
+        build_target_package(
+            &config,
+            build_config,
+            &project_root,
+            device_profile,
+            target,
+            &build_dir,
+            &target_build_dir,
+            output_override,
+            reporter,
+        );
     }
 
     reporter.complete("Build complete");
+}
+
+fn build_target_rootfs(
+    rootfs_config: &project::RootfsConfig,
+    project_root: &Path,
+    device_profile: &devices::DeviceProfile,
+    target_build_dir: &Path,
+    reporter: &Reporter,
+) {
+    reporter.status(&format!(
+        "[1/4] Building rootfs ({})...",
+        rootfs_config.rootfs_type
+    ));
+    let rootfs_tarball = target_build_dir.join("rootfs.tar.gz");
+    let rootfs_img = target_build_dir.join("rootfs.img");
+
+    let cache_dir = std::env::var("HOME").map_or_else(
+        |_| PathBuf::from("/tmp/lf-cache/docker"),
+        |h| PathBuf::from(h).join(".cache/lf/docker"),
+    );
+
+    if let Err(e) = build::docker::build_rootfs_docker(
+        rootfs_config,
+        project_root,
+        &rootfs_tarball,
+        &cache_dir,
+        reporter,
+    ) {
+        die_err(&e);
+    }
+
+    if device_profile.boot_medium == devices::BootMedium::SpiNand {
+        reporter.verbose("Converting to UBI format...");
+        if let Err(e) =
+            rootfs::build_rootfs_img(&rootfs_tarball, &rootfs_img, device_profile, reporter)
+        {
+            die_err(&e);
+        }
+    } else {
+        reporter.verbose("Note: SD Card rootfs requires ext4 formatting (not yet implemented)");
+        reporter.verbose(&format!(
+            "      Using tarball: {}",
+            rootfs_tarball.display()
+        ));
+    }
+
+    let rootfs_size = std::fs::metadata(&rootfs_tarball)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    reporter.status(&format!(
+        "  Rootfs built ({})",
+        format_byte_size(rootfs_size)
+    ));
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_target_uboot(
+    config: &project::ProjectConfig,
+    project_root: &Path,
+    device_profile: &devices::DeviceProfile,
+    target_build_dir: &Path,
+    reporter: &Reporter,
+) {
+    reporter.status("[2/4] Building U-Boot...");
+    let uboot_dir = target_build_dir.join("uboot");
+    let Some(ref uboot_config) = config.uboot else {
+        reporter.status("  U-Boot skipped (no [uboot] in lf.toml)");
+        return;
+    };
+
+    if let Some(ref prebuilt) = uboot_config.prebuilt {
+        let prebuilt_path = project_root.join(prebuilt);
+        reporter.verbose(&format!(
+            "  Using prebuilt U-Boot: {}",
+            prebuilt_path.display()
+        ));
+        reporter.status("  Warning: rockusb support cannot be guaranteed with prebuilt images");
+        if let Err(e) = std::fs::create_dir_all(&uboot_dir) {
+            die(&format!("Failed to create uboot build dir: {e}"), 1);
+        }
+        if let Err(e) = std::fs::copy(&prebuilt_path, uboot_dir.join("uboot.img")) {
+            die(&format!("Failed to copy prebuilt uboot.img: {e}"), 1);
+        }
+        reporter.status("  U-Boot copied (prebuilt)");
+        return;
+    }
+
+    let uboot_src = uboot_config
+        .path
+        .as_ref()
+        .map(|p| project_root.join(p))
+        .or_else(|| config.sources.uboot.clone());
+
+    let Some(uboot_src) = uboot_src else {
+        reporter.status("  U-Boot skipped (set sources.uboot or [uboot].path in lf.toml)");
+        return;
+    };
+
+    if uboot_dir.join("uboot.img").exists() {
+        reporter.status("  U-Boot already built (use --clean to rebuild)");
+        return;
+    }
+
+    let rkbin = project_root.join(&config.sources.rkbin);
+    let toolchain =
+        match build::uboot::discover_toolchain(config.sources.toolchain.as_deref(), &rkbin) {
+            Ok(tc) => tc,
+            Err(e) => die_err(&e),
+        };
+
+    reporter.verbose(&format!("  Source:    {}", uboot_src.display()));
+    reporter.verbose(&format!("  Toolchain: {}", toolchain.display()));
+    reporter.verbose(&format!("  Defconfig: {}", device_profile.uboot_defconfig));
+    reporter.verbose(&format!(
+        "  Medium:    {}",
+        device_profile.uboot_medium_fragment
+    ));
+    reporter.verbose("  Rockusb:   always enabled");
+
+    match build::uboot::build_uboot(
+        &uboot_src,
+        &rkbin,
+        &toolchain,
+        device_profile,
+        &uboot_dir,
+        reporter,
+    ) {
+        Ok(out) => {
+            reporter.verbose(&format!("  Output: {}", out.uboot_img.display()));
+            if out.idblock_img.is_some() {
+                reporter.verbose("  Idblock: built with compiled SPL");
+            }
+            reporter.status("  U-Boot compiled");
+        }
+        Err(e) => die_err(&e),
+    }
+}
+
+fn build_target_kernel(
+    config: &project::ProjectConfig,
+    project_root: &Path,
+    device_profile: &devices::DeviceProfile,
+    target_build_dir: &Path,
+    reporter: &Reporter,
+) {
+    reporter.status("[3/4] Building kernel...");
+    let boot_img_path = target_build_dir.join("boot.img");
+
+    let Some(ref kernel_config) = config.kernel else {
+        reporter.status("  Kernel skipped (no [kernel] in lf.toml)");
+        return;
+    };
+
+    if let Some(ref prebuilt) = kernel_config.prebuilt {
+        let prebuilt_path = project_root.join(prebuilt);
+        reporter.verbose(&format!(
+            "  Using prebuilt boot.img: {}",
+            prebuilt_path.display()
+        ));
+        if let Err(e) = std::fs::copy(&prebuilt_path, &boot_img_path) {
+            die(&format!("Failed to copy prebuilt boot.img: {e}"), 1);
+        }
+        reporter.status("  Kernel copied (prebuilt)");
+        return;
+    }
+
+    if boot_img_path.exists() {
+        reporter.status("  Kernel already built (use --clean to rebuild)");
+        return;
+    }
+
+    let kernel_src = kernel_config
+        .path
+        .as_ref()
+        .map(|p| project_root.join(p))
+        .or_else(|| config.sources.kernel.clone());
+
+    let Some(kernel_src) = kernel_src else {
+        reporter.status("  Kernel skipped (set [kernel].path or sources.kernel in lf.toml)");
+        return;
+    };
+
+    let rkbin = project_root.join(&config.sources.rkbin);
+    let toolchain =
+        match build::uboot::discover_toolchain(config.sources.toolchain.as_deref(), &rkbin) {
+            Ok(tc) => tc,
+            Err(e) => die_err(&e),
+        };
+
+    let defconfig = kernel_config.defconfig.as_deref();
+    let dtb_override = kernel_config.dtb.as_deref();
+
+    let fragments: Vec<PathBuf> = kernel_config
+        .config_fragments
+        .iter()
+        .map(|f| project_root.join(f))
+        .collect();
+
+    reporter.verbose(&format!("  Source:    {}", kernel_src.display()));
+    reporter.verbose(&format!("  Toolchain: {}", toolchain.display()));
+    if let Some(dc) = defconfig {
+        reporter.verbose(&format!("  Defconfig: {dc}"));
+    }
+
+    match build::kernel::build_kernel(
+        &kernel_src,
+        &toolchain,
+        device_profile,
+        defconfig,
+        &fragments,
+        dtb_override,
+        target_build_dir,
+        reporter,
+    ) {
+        Ok(out) => {
+            reporter.verbose(&format!("  Output: {}", out.boot_img.display()));
+            reporter.status("  Kernel compiled + FIT packaged");
+        }
+        Err(e) => die_err(&e),
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn build_target_package(
+    config: &project::ProjectConfig,
+    build_config: &project::BuildConfig,
+    project_root: &Path,
+    device_profile: &devices::DeviceProfile,
+    target: &project::Target,
+    build_dir: &Path,
+    target_build_dir: &Path,
+    output_override: Option<&str>,
+    reporter: &Reporter,
+) {
+    reporter.status("[4/4] Packaging firmware...");
+
+    // Build download.bin (boot loader)
+    let rkbin_base = project_root.join(&config.sources.rkbin);
+    let rkboot_config = loader::rkboot_config_from_profile(device_profile);
+    let download_data = match loader::build_download_bin(&rkboot_config, &rkbin_base) {
+        Ok(data) => data,
+        Err(e) => die_err(&e),
+    };
+    let download_path = target_build_dir.join("download.bin");
+    if let Err(e) = std::fs::write(&download_path, &download_data) {
+        die(&format!("Failed to write download.bin: {e}"), 1);
+    }
+    reporter.verbose(&format!("  download.bin: {} bytes", download_data.len()));
+
+    // Build idblock.img — use Docker-built version if it exists, else fall back to rkbin blobs
+    let idblock_dir = target_build_dir.join("uboot");
+    if let Err(e) = std::fs::create_dir_all(&idblock_dir) {
+        die(&format!("Failed to create uboot dir: {e}"), 1);
+    }
+    let idblock_path = idblock_dir.join("idblock.img");
+    if idblock_path.exists() {
+        reporter.verbose("  idblock.img already built (use --clean to rebuild)");
+    } else {
+        reporter.verbose("  Building idblock.img from rkbin pre-built SPL (fallback)");
+        let idblock_data = match loader::build_idblock(device_profile, &rkbin_base, None) {
+            Ok(data) => data,
+            Err(e) => die_err(&e),
+        };
+        if let Err(e) = std::fs::write(&idblock_path, &idblock_data) {
+            die(&format!("Failed to write idblock.img: {e}"), 1);
+        }
+        reporter.verbose(&format!(
+            "  idblock.img: {} bytes (rkbin fallback)",
+            idblock_data.len()
+        ));
+    }
+
+    // Build env.img
+    let extra_vars: Vec<(String, String)> = config
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let env_txt = env::generate_env_txt(device_profile, &extra_vars);
+    let env_size = match device_profile.boot_medium {
+        devices::BootMedium::SpiNand => 256 * 1024,
+        devices::BootMedium::SdCard => 32 * 1024,
+    };
+    let env_img_path = target_build_dir.join("env.img");
+    if let Err(e) = env::build_env_img(&env_txt, &env_img_path, env_size) {
+        die_err(&e);
+    }
+    reporter.verbose(&format!("  env.img: {env_size} bytes"));
+
+    // Write package-file
+    let mut pkg_lines = Vec::new();
+    pkg_lines.push("package-file\tpackage-file".to_string());
+    pkg_lines.push("bootloader\tdownload.bin".to_string());
+    pkg_lines.push("env\tenv.img".to_string());
+
+    let conditional_entries: &[(&str, &str)] = &[
+        ("idblock", "uboot/idblock.img"),
+        ("uboot", "uboot/uboot.img"),
+        ("boot", "boot.img"),
+        ("rootfs", "rootfs.img"),
+        ("oem", "oem.img"),
+        ("userdata", "userdata.img"),
+    ];
+    for &(name, path) in conditional_entries {
+        if target_build_dir.join(path).exists() {
+            pkg_lines.push(format!("{name}\t{path}"));
+        } else if name == "rootfs" && device_profile.boot_medium == devices::BootMedium::SpiNand {
+            reporter.status(&format!(
+                "  Warning: {path} not found, firmware will be incomplete"
+            ));
+        }
+    }
+
+    let pkg_content = pkg_lines.join("\n") + "\n";
+    let pkg_file_path = target_build_dir.join("package-file");
+    if let Err(e) = std::fs::write(&pkg_file_path, &pkg_content) {
+        die(&format!("Failed to write package-file: {e}"), 1);
+    }
+
+    // Build firmware image
+    let model = build_config.model.as_deref().unwrap_or(device_profile.name);
+    let manufacturer = build_config.manufacturer.as_deref().unwrap_or("Luckfox");
+    let partition_offsets = devices::partition_map(device_profile);
+
+    let fw_output = output_override.map_or_else(
+        || build_dir.join(format!("{}-update.img", target.device)),
+        PathBuf::from,
+    );
+    reporter.verbose(&format!("  Model: {model}"));
+    reporter.verbose(&format!("  Manufacturer: {manufacturer}"));
+
+    let fw_data = match build::build_firmware_from_package(
+        &pkg_file_path,
+        target_build_dir,
+        model,
+        manufacturer,
+        devices::rkfw_chip_type(device_profile),
+        Some(&partition_offsets),
+    ) {
+        Ok(data) => data,
+        Err(e) => die_err(&e),
+    };
+
+    if let Err(e) = build::write_file(&fw_output, &fw_data) {
+        die_err(&error::Error::from(e));
+    }
+
+    reporter.status(&format!(
+        "  Firmware: {} ({})",
+        fw_output.display(),
+        format_byte_size(fw_data.len() as u64)
+    ));
 }
 
 fn cmd_config(
@@ -1121,10 +1150,10 @@ fn cmd_config(
     }
 
     let Some(key) = key else {
-        // No key — show available keys
-        reporter.status("Available config keys:");
-        for (k, desc) in config::KNOWN_KEYS {
-            reporter.status(&format!("  {k:20} {desc}"));
+        let mut cli = build_cli();
+        if let Some(cmd) = cli.find_subcommand_mut("config") {
+            let _ = cmd.print_help();
+            println!();
         }
         return;
     };
@@ -1232,7 +1261,7 @@ fn cmd_config_upgrade() {
 fn cmd_init(name: &str, device: &str, fetch: bool, reporter: &Reporter) {
     // Validate device exists
     let Some(profile) = devices::get_device(device) else {
-        die_unknown_device(device);
+        die_unknown_device(device, reporter);
     };
 
     let project_dir = Path::new(name);
@@ -1251,7 +1280,7 @@ fn cmd_init(name: &str, device: &str, fetch: bool, reporter: &Reporter) {
 
     // Write overlay files (embedded templates + device-specific link_mount)
     let overlay_dir = project_dir.join("overlay");
-    if let Err(e) = overlay::write_overlay(&overlay_dir, name, profile) {
+    if let Err(e) = overlay::write_overlay(&overlay_dir, name, overlay::DEFAULT_IP, profile, helper_bin()) {
         die(&format!("Failed to write overlay files: {e}"), 1);
     }
 
@@ -1281,19 +1310,94 @@ fn cmd_init(name: &str, device: &str, fetch: bool, reporter: &Reporter) {
     }
 }
 
-fn cmd_sources_fetch(reporter: &Reporter) {
-    let Some(project_root) = project::find_project_root() else {
-        die(
-            &"Could not find lf.toml. Run 'lf init' to create a new project.",
-            2,
-        );
+/// JSON-serializable overlay sync result.
+#[derive(Facet)]
+struct OverlaySyncJson {
+    hostname: String,
+    ip: String,
+    device: String,
+    overlay_dir: String,
+    files: Vec<String>,
+}
+
+fn cmd_overlay_sync(reporter: &Reporter) {
+    let (root, config) = load_project();
+
+    let hostname = config
+        .project
+        .hostname
+        .as_deref()
+        .unwrap_or(&config.project.name);
+    let ip = config
+        .project
+        .ip
+        .as_deref()
+        .unwrap_or(overlay::DEFAULT_IP);
+
+    let device_name = config.project.device.as_deref().unwrap_or_else(|| {
+        if config.targets.len() == 1 {
+            config.targets[0].device.as_str()
+        } else {
+            die(
+                &"Multiple targets in lf.toml; set project.device to select one",
+                2,
+            );
+        }
+    });
+    let Some(profile) = devices::get_device(device_name) else {
+        die_unknown_device(device_name, reporter);
     };
 
-    let config_path = project_root.join("lf.toml");
-    let config = match project::load_config(&config_path) {
-        Ok(cfg) => cfg,
-        Err(e) => die_err(&e),
+    let overlay_dir = root.join("overlay");
+    reporter.status(&format!("Syncing overlay in {}", overlay_dir.display()));
+    reporter.status(&format!("  hostname: {hostname}"));
+    reporter.status(&format!("  ip: {ip}"));
+    reporter.status(&format!("  device: {device_name}"));
+
+    if let Err(e) = overlay::write_overlay(&overlay_dir, hostname, ip, profile, helper_bin()) {
+        die(&format!("Failed to write overlay files: {e}"), 1);
+    }
+
+    if reporter.is_json() {
+        // List files that were written
+        let mut files = Vec::new();
+        collect_files(&overlay_dir, &overlay_dir, &mut files);
+        let info = OverlaySyncJson {
+            hostname: hostname.to_string(),
+            ip: ip.to_string(),
+            device: device_name.to_string(),
+            overlay_dir: overlay_dir.display().to_string(),
+            files,
+        };
+        match facet_json::to_string(&info) {
+            Ok(s) => println!("{s}"),
+            Err(e) => die(&format!("JSON serialization failed: {e}"), 1),
+        }
+        return;
+    }
+
+    reporter.complete("Overlay synced");
+}
+
+/// Recursively collect file paths relative to `base` from `dir`.
+fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
     };
+    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(base, &path, out);
+        } else if let Ok(rel) = path.strip_prefix(base) {
+            out.push(rel.display().to_string());
+        }
+    }
+}
+
+fn cmd_sources_fetch(reporter: &Reporter) {
+    let (_root, config) = load_project();
 
     if let Err(e) = sources::fetch_all(&config, reporter) {
         die_err(&e);
@@ -1301,18 +1405,7 @@ fn cmd_sources_fetch(reporter: &Reporter) {
 }
 
 fn cmd_sources_list(reporter: &Reporter) {
-    let Some(project_root) = project::find_project_root() else {
-        die(
-            &"Could not find lf.toml. Run 'lf init' to create a new project.",
-            2,
-        );
-    };
-
-    let config_path = project_root.join("lf.toml");
-    let config = match project::load_config(&config_path) {
-        Ok(cfg) => cfg,
-        Err(e) => die_err(&e),
-    };
+    let (_root, config) = load_project();
 
     reporter.status("Sources (from lf.toml):");
     sources::list_sources(&config.sources, reporter);
@@ -1323,7 +1416,7 @@ fn cmd_build_rootfs(source: &str, device_name: &str, output: &str, reporter: &Re
     let output_path = Path::new(output);
 
     let Some(device) = devices::get_device(device_name) else {
-        die_unknown_device(device_name);
+        die_unknown_device(device_name, reporter);
     };
 
     if device.boot_medium != devices::BootMedium::SpiNand {
@@ -1602,6 +1695,153 @@ fn cmd_boot(file: &str, path: Option<&str>, serial: Option<&str>, reporter: &Rep
     }
 }
 
+/// Acquire a device in loader mode, handling maskrom boot upload and running-device
+/// reboot as needed. Returns the device ready for flashing.
+///
+/// In dry-run mode with no device available, prints the firmware plan and exits.
+#[allow(clippy::too_many_lines)]
+fn acquire_loader_device(
+    fw: &firmware::Firmware,
+    path: Option<&str>,
+    serial: Option<&str>,
+    dry_run: bool,
+    reporter: &Reporter,
+) -> usb_protocol::Device<usb_protocol::Loader> {
+    // Phase 1: Try to open a maskrom/loader device directly
+    #[allow(clippy::option_if_let_else)] // match is clearer than map_or_else with process::exit
+    match usb_protocol::open_device(path, serial) {
+        Ok(opened) => match opened {
+            usb_protocol::OpenedDevice::Maskrom(maskrom_dev) => {
+                report_device(&maskrom_dev, reporter);
+                upload_boot_and_wait(fw, maskrom_dev, path, reporter)
+            }
+            usb_protocol::OpenedDevice::Loader(dev) => {
+                report_device(&dev, reporter);
+                dev
+            }
+        },
+        Err(_) => acquire_via_running_device(fw, path, serial, dry_run, reporter),
+    }
+}
+
+/// Upload boot loader to a maskrom device and wait for it to appear in loader mode.
+fn upload_boot_and_wait(
+    fw: &firmware::Firmware,
+    maskrom_dev: usb_protocol::Device<usb_protocol::Maskrom>,
+    path: Option<&str>,
+    reporter: &Reporter,
+) -> usb_protocol::Device<usb_protocol::Loader> {
+    let Some(boot_data) = fw.boot_data() else {
+        die(
+            &"Device in maskrom mode but firmware has no boot section",
+            4,
+        );
+    };
+    reporter.status("Device in maskrom mode, uploading boot loader...");
+    if let Err(e) = maskrom_dev.upload_boot(boot_data, reporter) {
+        die_err(&e);
+    }
+    reporter.status("Boot upload complete, waiting for device...");
+    match usb_protocol::wait_for_loader(path, 10, reporter) {
+        Ok(d) => {
+            report_device(&d, reporter);
+            d
+        }
+        Err(e) => die_err(&e),
+    }
+}
+
+/// Phase 2-3: No rockusb device found — find a running device, reboot it to
+/// loader via ADB, and handle maskrom fallback for SPI-NAND devices.
+#[allow(clippy::too_many_lines)]
+fn acquire_via_running_device(
+    fw: &firmware::Firmware,
+    path: Option<&str>,
+    serial: Option<&str>,
+    dry_run: bool,
+    reporter: &Reporter,
+) -> usb_protocol::Device<usb_protocol::Loader> {
+    // In dry-run mode, don't reboot — just show the partition plan and exit.
+    if dry_run {
+        reporter.status("Dry run — no device in loader/maskrom mode, showing firmware plan:");
+        for entry in &fw.entries {
+            if flash::should_write(entry) {
+                let sectors = entry.data_size.div_ceil(512);
+                reporter.status(&format!(
+                    "  {} @ sector 0x{:X} ({} sectors, {} bytes)",
+                    entry.name, entry.flash_offset, sectors, entry.data_size
+                ));
+            }
+        }
+        std::process::exit(0);
+    }
+
+    let devices = match usb_protocol::list_devices() {
+        Ok(d) => d,
+        Err(e) => die_err(&e),
+    };
+
+    let running: Vec<_> = devices
+        .iter()
+        .filter(|d| d.mode == "running")
+        .filter(|d| match (serial, path) {
+            (Some(s), _) => d.serial.as_deref().is_some_and(|ds| ds.starts_with(s)),
+            (None, Some(p)) => d.path == p,
+            (None, None) => true,
+        })
+        .collect();
+
+    let target = match running.len() {
+        0 => {
+            die_err(&error::Error::Device(
+                "No Rockchip device found (maskrom, loader, or running)".to_string(),
+            ));
+        }
+        1 => &running[0],
+        n => {
+            die(
+                &format!(
+                    "Found {n} running devices; use --device or --serial to select one.\nRun `lf device list` to see available devices."
+                ),
+                3,
+            );
+        }
+    };
+
+    // Remember the USB path (stable across reboots — it's physical)
+    let usb_path = target.path.clone();
+    reporter.status(&format!(
+        "Found running device at path={usb_path}, rebooting to loader..."
+    ));
+
+    // Phase 3: Reboot to loader via lf-vendor helper
+    let conn = match adb::AdbConn::open(Some(&usb_path), None) {
+        Ok(c) => c,
+        Err(e) => die_err(&e),
+    };
+    let conn = match conn.connect() {
+        Ok(c) => c,
+        Err(e) => die_err(&e),
+    };
+    adb_reboot_to_loader(&conn);
+    drop(conn);
+
+    // SPI-NAND devices enter bootrom (maskrom) via U-Boot's rbrom command,
+    // while eMMC/SD devices may enter U-Boot's rockusb (loader) directly.
+    // Wait for whichever mode appears and handle accordingly.
+    match usb_protocol::wait_for_any_device(Some(&usb_path), 15, reporter) {
+        Ok(usb_protocol::OpenedDevice::Loader(d)) => {
+            report_device(&d, reporter);
+            d
+        }
+        Ok(usb_protocol::OpenedDevice::Maskrom(maskrom_dev)) => {
+            report_device(&maskrom_dev, reporter);
+            upload_boot_and_wait(fw, maskrom_dev, Some(&usb_path), reporter)
+        }
+        Err(e) => die_err(&e),
+    }
+}
+
 fn cmd_flash(
     file: &str,
     path: Option<&str>,
@@ -1613,144 +1853,7 @@ fn cmd_flash(
     let fw = load_firmware(file);
     print_firmware_info(&fw, reporter);
 
-    // Phase 1: Try to open a maskrom/loader device directly
-    #[allow(clippy::option_if_let_else)] // match is clearer than map_or_else with process::exit
-    let dev = match usb_protocol::open_device(path, serial) {
-        Ok(opened) => match opened {
-            usb_protocol::OpenedDevice::Maskrom(maskrom_dev) => {
-                report_device(&maskrom_dev, reporter);
-
-                let Some(boot_data) = fw.boot_data() else {
-                    die(
-                        &"Device in maskrom mode but firmware has no boot section",
-                        4,
-                    );
-                };
-                reporter.status("Device in maskrom mode, uploading boot loader...");
-                if let Err(e) = maskrom_dev.upload_boot(boot_data, reporter) {
-                    die_err(&e);
-                }
-                reporter.status("Boot upload complete, waiting for device...");
-
-                match usb_protocol::wait_for_loader(path, 10, reporter) {
-                    Ok(d) => {
-                        report_device(&d, reporter);
-                        d
-                    }
-                    Err(e) => die_err(&e),
-                }
-            }
-            usb_protocol::OpenedDevice::Loader(dev) => {
-                report_device(&dev, reporter);
-                dev
-            }
-        },
-        Err(_) => {
-            // Phase 2: No rockusb device — look for a running device.
-            // In dry-run mode, don't reboot the device — just show the
-            // partition plan from the firmware image and exit.
-            if dry_run {
-                reporter.status("Dry run — no device in loader/maskrom mode, showing firmware plan:");
-                for entry in &fw.entries {
-                    if flash::should_write(entry) {
-                        let sectors = entry.data_size.div_ceil(512);
-                        reporter.status(&format!(
-                            "  {} @ sector 0x{:X} ({} sectors, {} bytes)",
-                            entry.name, entry.flash_offset, sectors, entry.data_size
-                        ));
-                    }
-                }
-                std::process::exit(0);
-            }
-
-            let devices = match usb_protocol::list_devices() {
-                Ok(d) => d,
-                Err(e) => die_err(&e),
-            };
-
-            let running: Vec<_> = devices
-                .iter()
-                .filter(|d| d.mode == "running")
-                .filter(|d| match (serial, path) {
-                    (Some(s), _) => d.serial.as_deref().is_some_and(|ds| ds.starts_with(s)),
-                    (None, Some(p)) => d.path == p,
-                    (None, None) => true,
-                })
-                .collect();
-
-            let target = match running.len() {
-                0 => {
-                    die_err(&error::Error::Device(
-                        "No Rockchip device found (maskrom, loader, or running)".to_string(),
-                    ));
-                }
-                1 => &running[0],
-                n => {
-                    die(
-                        &format!(
-                            "Found {n} running devices; use --device or --serial to select one.\nRun `lf device list` to see available devices."
-                        ),
-                        3,
-                    );
-                }
-            };
-
-            // Remember the USB path (stable across reboots — it's physical)
-            let usb_path = target.path.clone();
-            reporter.status(&format!(
-                "Found running device at path={usb_path}, rebooting to loader..."
-            ));
-
-            // Phase 3: Reboot to loader via lf-vendor helper
-            //
-            // The ADB reboot service doesn't reliably trigger RESTART2 on all
-            // devices (busybox adbd may not support it). Instead, push the
-            // lf-vendor helper which writes the boot mode register directly
-            // via /dev/mem and calls the reboot syscall.
-            let conn = match adb::AdbConn::open(Some(&usb_path), None) {
-                Ok(c) => c,
-                Err(e) => die_err(&e),
-            };
-            let conn = match conn.connect() {
-                Ok(c) => c,
-                Err(e) => die_err(&e),
-            };
-            adb_reboot_to_loader(&conn);
-            drop(conn);
-
-            // SPI-NAND devices enter bootrom (maskrom) via U-Boot's rbrom command,
-            // while eMMC/SD devices may enter U-Boot's rockusb (loader) directly.
-            // Wait for whichever mode appears and handle accordingly.
-            match usb_protocol::wait_for_any_device(Some(&usb_path), 15, reporter) {
-                Ok(usb_protocol::OpenedDevice::Loader(d)) => {
-                    report_device(&d, reporter);
-                    d
-                }
-                Ok(usb_protocol::OpenedDevice::Maskrom(maskrom_dev)) => {
-                    // SPI-NAND path: device entered bootrom, upload boot loader
-                    let Some(boot_data) = fw.boot_data() else {
-                        die(
-                            &"Device rebooted to maskrom but firmware has no boot section",
-                            4,
-                        );
-                    };
-                    reporter.status("Device entered maskrom, uploading boot loader...");
-                    if let Err(e) = maskrom_dev.upload_boot(boot_data, reporter) {
-                        die_err(&e);
-                    }
-                    reporter.status("Boot upload complete, waiting for loader...");
-                    match usb_protocol::wait_for_loader(Some(&usb_path), 10, reporter) {
-                        Ok(d) => {
-                            report_device(&d, reporter);
-                            d
-                        }
-                        Err(e) => die_err(&e),
-                    }
-                }
-                Err(e) => die_err(&e),
-            }
-        }
-    };
+    let dev = acquire_loader_device(&fw, path, serial, dry_run, reporter);
 
     let opts = flash::FlashOptions {
         dry_run,
@@ -1910,9 +2013,21 @@ const LF_VENDOR_BIN: &[u8] = include_bytes!(concat!(
     "/../../target/armv7-unknown-linux-musleabihf/release/lf-vendor"
 ));
 
+/// Return the embedded device-helper binary for overlay inclusion.
+#[cfg(feature = "device-helper")]
+#[allow(clippy::unnecessary_wraps)]
+const fn helper_bin() -> Option<&'static [u8]> {
+    Some(LF_VENDOR_BIN)
+}
+#[cfg(not(feature = "device-helper"))]
+const fn helper_bin() -> Option<&'static [u8]> {
+    None
+}
+
 const LF_VENDOR_REMOTE: &str = "/tmp/lf-vendor";
 
-fn adb_ensure_helper(conn: &adb::AdbConn<adb::Connected>) {
+/// Push the lf-vendor helper binary to the device and make it executable.
+fn adb_push_helper(conn: &adb::AdbConn<adb::Connected>) {
     #[cfg(feature = "device-helper")]
     {
         if let Err(e) = conn.push_file(LF_VENDOR_BIN, LF_VENDOR_REMOTE) {
@@ -1925,14 +2040,14 @@ fn adb_ensure_helper(conn: &adb::AdbConn<adb::Connected>) {
     {
         let _ = conn;
         die(
-            &"ADB vendor storage requires the 'adb-vendor' feature.\nBuild with: cargo build --features adb-vendor",
+            &"ADB vendor storage requires the 'device-helper' feature.\nBuild with: cargo build --features device-helper",
             2,
         );
     }
 }
 
 fn adb_vendor_read(conn: &adb::AdbConn<adb::Connected>, id: u16) {
-    adb_ensure_helper(conn);
+    adb_push_helper(conn);
     let output = match conn.run_command(&format!("{LF_VENDOR_REMOTE} read {id}")) {
         Ok(o) => o,
         Err(e) => die_err(&e),
@@ -1940,7 +2055,10 @@ fn adb_vendor_read(conn: &adb::AdbConn<adb::Connected>, id: u16) {
     let out = String::from_utf8_lossy(&output).trim().to_string();
     // Helper prints hex on success, error messages on failure
     if out.is_empty() {
-        die(&"No response from vendor storage helper (is /dev/vendor_storage available?)", 5);
+        die(
+            &"No response from vendor storage helper (is /dev/vendor_storage available?)",
+            5,
+        );
     }
     if out.contains("Failed") || out.contains("error") || out.contains("Usage") {
         die(&out, 5);
@@ -1957,7 +2075,7 @@ fn adb_vendor_read(conn: &adb::AdbConn<adb::Connected>, id: u16) {
 }
 
 fn adb_vendor_write(conn: &adb::AdbConn<adb::Connected>, id: u16, value: &str) {
-    adb_ensure_helper(conn);
+    adb_push_helper(conn);
     let hex = value.as_bytes().iter().fold(String::new(), |mut acc, b| {
         use std::fmt::Write;
         let _ = write!(acc, "{b:02x}");
@@ -1980,23 +2098,9 @@ fn adb_vendor_write(conn: &adb::AdbConn<adb::Connected>, id: u16, value: &str) {
 /// and calls the reboot syscall with RESTART2("loader"). This is more reliable
 /// than the ADB reboot service since busybox adbd doesn't support RESTART2.
 fn adb_reboot_to_loader(conn: &adb::AdbConn<adb::Connected>) {
-    #[cfg(feature = "device-helper")]
-    {
-        if let Err(e) = conn.push_file(LF_VENDOR_BIN, LF_VENDOR_REMOTE) {
-            die_err(&e);
-        }
-        let _ = conn.run_command(&format!("chmod 755 {LF_VENDOR_REMOTE}"));
-        // Ignore errors — device reboots mid-stream
-        let _ = conn.run_command(&format!("{LF_VENDOR_REMOTE} reboot loader"));
-    }
-    #[cfg(not(feature = "device-helper"))]
-    {
-        let _ = conn;
-        die(
-            &"Reboot to loader requires the 'adb-vendor' feature.\nBuild with: cargo build --features adb-vendor",
-            2,
-        );
-    }
+    adb_push_helper(conn);
+    // Ignore errors — device reboots mid-stream
+    let _ = conn.run_command(&format!("{LF_VENDOR_REMOTE} reboot loader"));
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
@@ -2030,10 +2134,7 @@ fn parse_u32_maybe_hex(s: &str) -> std::result::Result<u32, String> {
                 s.parse::<u32>()
                     .map_err(|e| format!("invalid number '{s}': {e}"))
             },
-            |hex| {
-                u32::from_str_radix(hex, 16)
-                    .map_err(|e| format!("invalid hex value '{s}': {e}"))
-            },
+            |hex| u32::from_str_radix(hex, 16).map_err(|e| format!("invalid hex value '{s}': {e}")),
         )
 }
 
@@ -2042,6 +2143,17 @@ fn serial_arg() -> Arg {
         .long("serial")
         .env("LF_SERIAL")
         .help("Filter by serial prefix")
+}
+
+fn config_command() -> Command {
+    use std::fmt::Write;
+    let mut keys_help = String::from("Available keys:");
+    for (k, desc) in config::KNOWN_KEYS {
+        let _ = write!(keys_help, "\n  {k:24} {desc}");
+    }
+    Command::new("config")
+        .about("Get or set configuration values")
+        .after_help(keys_help)
 }
 
 fn device_list_command(name: &'static str) -> Command {
@@ -2213,13 +2325,11 @@ fn build_cli() -> Command {
                         .about("Build rootfs.img from directory or tarball")
                         .arg(
                             Arg::new("source")
-                                .required(true)
-                                .help("Source directory or .tar.gz"),
+                                .help("Source directory or .tar.gz (default: from project config)"),
                         )
                         .arg(
                             Arg::new("profile")
-                                .required(true)
-                                .help("Device profile name"),
+                                .help("Device profile name (default: from project config)"),
                         )
                         .arg(
                             Arg::new("output")
@@ -2499,8 +2609,7 @@ fn build_cli() -> Command {
                 ),
         )
         .subcommand(
-            Command::new("config")
-                .about("Get or set configuration values")
+            config_command()
                 .subcommand(
                     Command::new("upgrade").about("Show diff of new template sections for lf.toml"),
                 )
@@ -2536,6 +2645,22 @@ fn build_cli() -> Command {
                     Command::new("fetch").about("Download missing sources configured in lf.toml"),
                 )
                 .subcommand(Command::new("list").about("Show source paths and their status")),
+        )
+        .subcommand(
+            Command::new("overlay")
+                .about("Manage overlay filesystem")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .subcommand(
+                    Command::new("sync")
+                        .about("Re-generate overlay/ from lf.toml + current defaults")
+                        .arg(
+                            Arg::new("json")
+                                .long("json")
+                                .action(ArgAction::SetTrue)
+                                .help("Output as JSON"),
+                        ),
+                ),
         )
         .subcommand(
             Command::new("completions")
@@ -2575,12 +2700,8 @@ fn dispatch_device_list(sub: &ArgMatches, reporter: &Reporter) {
 }
 
 fn dispatch_shell(sub: &ArgMatches, device: Option<&str>) {
-    let serial = sub
-        .get_one::<String>("serial")
-        .map(std::string::String::as_str);
-    let command = sub
-        .get_one::<String>("command")
-        .map(std::string::String::as_str);
+    let serial = sub.get_one::<String>("serial").map(String::as_str);
+    let command = sub.get_one::<String>("command").map(String::as_str);
     cmd_device_shell(device, serial, command);
 }
 
@@ -2604,7 +2725,9 @@ fn dispatch_pack(sub: &ArgMatches, reporter: &Reporter) {
         d.as_str()
     } else {
         // Default to the directory containing the package-file
-        let parent = Path::new(package_file).parent().unwrap_or_else(|| Path::new("."));
+        let parent = Path::new(package_file)
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
         base_dir_default = if parent.as_os_str().is_empty() {
             ".".to_string()
         } else {
@@ -2612,20 +2735,14 @@ fn dispatch_pack(sub: &ArgMatches, reporter: &Reporter) {
         };
         &base_dir_default
     };
-    let explicit_output = sub
-        .get_one::<String>("output")
-        .map(std::string::String::as_str);
-    let device_profile = sub
-        .get_one::<String>("device-profile")
-        .map(std::string::String::as_str);
+    let explicit_output = sub.get_one::<String>("output").map(String::as_str);
+    let device_profile = sub.get_one::<String>("device-profile").map(String::as_str);
 
     // For pack, default is build/<device>-update.img (not build/<device>/update.img)
-    let output_resolved = resolve_pack_output(explicit_output, device_profile);
+    let output_resolved = resolve_output(explicit_output, "$DEVICE-update.img", device_profile);
     let output = output_resolved.as_str();
 
-    let model = sub
-        .get_one::<String>("model")
-        .map(std::string::String::as_str);
+    let model = sub.get_one::<String>("model").map(String::as_str);
     let manufacturer = sub
         .get_one::<String>("manufacturer")
         .expect("required by clap");
@@ -2644,9 +2761,7 @@ fn dispatch_pack(sub: &ArgMatches, reporter: &Reporter) {
 
 #[allow(clippy::too_many_lines, clippy::expect_used)] // expect() calls guarded by clap required(true)
 fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
-    let device = matches
-        .get_one::<String>("device")
-        .map(std::string::String::as_str);
+    let device = matches.get_one::<String>("device").map(String::as_str);
 
     // Validate --device looks like a USB port path (e.g. "1-2.3"), not a /dev/ path
     if let Some(d) = device
@@ -2675,36 +2790,26 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
             if let Some(subcmd) = sub.subcommand() {
                 match subcmd {
                     ("loader", sub) => {
-                        let ini_file = sub
-                            .get_one::<String>("ini-file")
-                            .map(std::string::String::as_str);
-                        let profile = sub
-                            .get_one::<String>("profile")
-                            .map(std::string::String::as_str);
-                        let rkbin_base = sub
-                            .get_one::<String>("rkbin-base")
-                            .map(std::string::String::as_str);
-                        let explicit = sub
-                            .get_one::<String>("output")
-                            .map(std::string::String::as_str);
-                        let output =
-                            resolve_build_output(explicit, "download.bin", profile);
+                        let ini_file = sub.get_one::<String>("ini-file").map(String::as_str);
+                        let profile = sub.get_one::<String>("profile").map(String::as_str);
+                        let rkbin_base = sub.get_one::<String>("rkbin-base").map(String::as_str);
+                        let explicit = sub.get_one::<String>("output").map(String::as_str);
+                        let output = resolve_output(explicit, "$DEVICE/download.bin", profile);
                         cmd_build_loader(ini_file, profile, rkbin_base, &output, reporter);
                         if sub.get_flag("pack") {
                             cmd_build_project(None, false, None, reporter);
                         } else {
                             let pkg = package_file_hint(Path::new(&output));
-                            reporter.status(&format!("Run `lf fw pack {pkg}` to repack firmware image"));
+                            reporter.status(&format!(
+                                "Run `lf fw pack {pkg}` to repack firmware image"
+                            ));
                         }
                     }
                     ("env", sub) => {
                         let device_name =
                             sub.get_one::<String>("profile").expect("required by clap");
-                        let explicit = sub
-                            .get_one::<String>("output")
-                            .map(std::string::String::as_str);
-                        let output =
-                            resolve_build_output(explicit, "env.img", Some(device_name));
+                        let explicit = sub.get_one::<String>("output").map(String::as_str);
+                        let output = resolve_output(explicit, "$DEVICE/env.img", Some(device_name));
                         let extra_vars: Vec<String> = sub
                             .get_many::<String>("var")
                             .unwrap_or_default()
@@ -2715,30 +2820,79 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                             cmd_build_project(None, false, None, reporter);
                         } else {
                             let pkg = package_file_hint(Path::new(&output));
-                            reporter.status(&format!("Run `lf fw pack {pkg}` to repack firmware image"));
+                            reporter.status(&format!(
+                                "Run `lf fw pack {pkg}` to repack firmware image"
+                            ));
                         }
                     }
                     ("rootfs", sub) => {
-                        let source = sub.get_one::<String>("source").expect("required by clap");
-                        let device_name =
-                            sub.get_one::<String>("profile").expect("required by clap");
-                        let explicit = sub
-                            .get_one::<String>("output")
-                            .map(std::string::String::as_str);
-                        let output =
-                            resolve_build_output(explicit, "rootfs.img", Some(device_name));
-                        cmd_build_rootfs(source, device_name, &output, reporter);
+                        let source = sub.get_one::<String>("source");
+                        let profile = sub.get_one::<String>("profile");
+                        let explicit_output = sub.get_one::<String>("output").map(String::as_str);
+
+                        match (source, profile) {
+                            (Some(source), Some(device_name)) => {
+                                // Explicit args: standalone mode
+                                let output = resolve_output(
+                                    explicit_output,
+                                    "$DEVICE/rootfs.img",
+                                    Some(device_name),
+                                );
+                                cmd_build_rootfs(source, device_name, &output, reporter);
+                            }
+                            (None, None) => {
+                                // No args: build from project config
+                                let (project_root, config) = load_project();
+                                let target = &config.targets[0];
+                                let device_name = &target.device;
+                                let Some(device_profile) =
+                                    devices::get_device(device_name)
+                                else {
+                                    die_unknown_device(device_name, reporter);
+                                };
+                                let target_build_dir =
+                                    project_root.join("build").join(device_name);
+                                std::fs::create_dir_all(&target_build_dir).unwrap_or_else(|e| {
+                                    die(&format!("Failed to create build dir: {e}"), 1);
+                                });
+                                let rootfs_name = target.rootfs.as_deref().unwrap_or("default");
+                                let rootfs_config = config
+                                    .rootfs
+                                    .get(rootfs_name)
+                                    .unwrap_or_else(|| {
+                                        die(
+                                            &format!(
+                                                "Rootfs config '{rootfs_name}' not found in lf.toml"
+                                            ),
+                                            2,
+                                        );
+                                    });
+                                build_target_rootfs(
+                                    rootfs_config,
+                                    &project_root,
+                                    device_profile,
+                                    &target_build_dir,
+                                    reporter,
+                                );
+                                reporter.complete(&format!(
+                                    "rootfs.img written to {}",
+                                    target_build_dir.join("rootfs.img").display()
+                                ));
+                            }
+                            _ => {
+                                die(
+                                    &"Provide both <source> and <profile>, or neither (to use project config)",
+                                    2,
+                                );
+                            }
+                        }
+
                         if sub.get_flag("pack") {
                             cmd_build_project(None, false, None, reporter);
-                        } else {
-                            let pkg = package_file_hint(Path::new(&output));
-                            reporter.status(&format!("Run `lf fw pack {pkg}` to repack firmware image"));
                         }
                     }
                     ("kernel", sub) => {
-                        let output = sub
-                            .get_one::<String>("output")
-                            .map(std::string::String::as_str);
+                        let output = sub.get_one::<String>("output").map(String::as_str);
                         cmd_build_kernel(output, reporter);
                         if sub.get_flag("pack") {
                             cmd_build_project(None, false, None, reporter);
@@ -2748,26 +2902,22 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                                 || "build/<device>/package-file".to_string(),
                                 |d| Path::new(d).join("package-file").display().to_string(),
                             );
-                            reporter.status(&format!("Run `lf fw pack {pkg}` to repack firmware image"));
+                            reporter.status(&format!(
+                                "Run `lf fw pack {pkg}` to repack firmware image"
+                            ));
                         }
                     }
                     _ => unreachable!(),
                 }
             } else {
-                let target = sub
-                    .get_one::<String>("variant")
-                    .map(std::string::String::as_str);
+                let target = sub.get_one::<String>("variant").map(String::as_str);
                 let clean = sub.get_flag("clean");
-                let output = sub
-                    .get_one::<String>("output")
-                    .map(std::string::String::as_str);
+                let output = sub.get_one::<String>("output").map(String::as_str);
                 cmd_build_project(target, clean, output, reporter);
             }
         }
         Some(("flash", sub)) => {
-            let serial = sub
-                .get_one::<String>("serial")
-                .map(std::string::String::as_str);
+            let serial = sub.get_one::<String>("serial").map(String::as_str);
             let file = sub.get_one::<String>("file").expect("required by clap");
             let dry_run = sub.get_flag("dry-run");
             let skip_unchanged = sub.get_flag("skip-unchanged");
@@ -2791,9 +2941,7 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
             Some(("profiles", _)) => cmd_build_list_devices(reporter),
             Some(("shell", sub)) => dispatch_shell(sub, device),
             Some(("push", sub)) => {
-                let serial = sub
-                    .get_one::<String>("serial")
-                    .map(std::string::String::as_str);
+                let serial = sub.get_one::<String>("serial").map(String::as_str);
                 let file = sub.get_one::<String>("file").expect("required by clap");
                 let remote_path = sub
                     .get_one::<String>("remote-path")
@@ -2807,9 +2955,7 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                 cmd_device_push(file, remote_path, mode, device, serial, reporter);
             }
             Some(("pull", sub)) => {
-                let serial = sub
-                    .get_one::<String>("serial")
-                    .map(std::string::String::as_str);
+                let serial = sub.get_one::<String>("serial").map(String::as_str);
                 let remote_path = sub
                     .get_one::<String>("remote-path")
                     .expect("required by clap");
@@ -2817,9 +2963,7 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                 cmd_device_pull(remote_path, file, device, serial, reporter);
             }
             Some(("info", sub)) => {
-                let serial = sub
-                    .get_one::<String>("serial")
-                    .map(std::string::String::as_str);
+                let serial = sub.get_one::<String>("serial").map(String::as_str);
                 if sub.get_flag("json") {
                     let json_reporter = Reporter::new(OutputMode::Json);
                     cmd_device_info(device, serial, &json_reporter);
@@ -2828,9 +2972,7 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                 }
             }
             Some(("serial", sub)) => {
-                let serial = sub
-                    .get_one::<String>("serial")
-                    .map(std::string::String::as_str);
+                let serial = sub.get_one::<String>("serial").map(String::as_str);
                 match sub.subcommand() {
                     Some(("read", _)) => cmd_serial_read(device, serial),
                     Some(("write", sub)) => {
@@ -2841,26 +2983,20 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                 }
             }
             Some(("read", sub)) => {
-                let serial = sub
-                    .get_one::<String>("serial")
-                    .map(std::string::String::as_str);
+                let serial = sub.get_one::<String>("serial").map(String::as_str);
                 let sector = *sub.get_one::<u32>("sector").expect("required by clap");
                 let count = *sub.get_one::<u32>("count").expect("required by clap");
                 let outfile = sub.get_one::<String>("outfile").expect("required by clap");
                 cmd_read(sector, count, outfile, device, serial, reporter);
             }
             Some(("write", sub)) => {
-                let serial = sub
-                    .get_one::<String>("serial")
-                    .map(std::string::String::as_str);
+                let serial = sub.get_one::<String>("serial").map(String::as_str);
                 let sector = *sub.get_one::<u32>("sector").expect("required by clap");
                 let file = sub.get_one::<String>("file").expect("required by clap");
                 cmd_write(sector, file, device, serial, reporter);
             }
             Some(("erase", sub)) => {
-                let serial = sub
-                    .get_one::<String>("serial")
-                    .map(std::string::String::as_str);
+                let serial = sub.get_one::<String>("serial").map(String::as_str);
                 let force = sub.get_flag("force");
                 let dry_run = sub.get_flag("dry-run");
                 let sector = *sub.get_one::<u32>("sector").expect("required by clap");
@@ -2868,16 +3004,12 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                 cmd_erase(sector, count, force, dry_run, device, serial, reporter);
             }
             Some(("boot", sub)) => {
-                let serial = sub
-                    .get_one::<String>("serial")
-                    .map(std::string::String::as_str);
+                let serial = sub.get_one::<String>("serial").map(String::as_str);
                 let file = sub.get_one::<String>("file").expect("required by clap");
                 cmd_boot(file, device, serial, reporter);
             }
             Some(("reset", sub)) => {
-                let serial = sub
-                    .get_one::<String>("serial")
-                    .map(std::string::String::as_str);
+                let serial = sub.get_one::<String>("serial").map(String::as_str);
                 cmd_reset(device, serial, reporter);
             }
             Some(("wait-for-boot", sub)) => {
@@ -2909,6 +3041,17 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
             Some(("list", _)) => cmd_sources_list(reporter),
             _ => unreachable!(),
         },
+        Some(("overlay", sub)) => match sub.subcommand() {
+            Some(("sync", sub)) => {
+                if sub.get_flag("json") {
+                    let json_reporter = Reporter::new(OutputMode::Json);
+                    cmd_overlay_sync(&json_reporter);
+                } else {
+                    cmd_overlay_sync(reporter);
+                }
+            }
+            _ => unreachable!(),
+        },
         Some(("config", sub)) => {
             if let Some(("upgrade", _)) = sub.subcommand() {
                 cmd_config_upgrade();
@@ -2916,12 +3059,8 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                 let global = sub.get_flag("global");
                 let list = sub.get_flag("list");
                 let unset = sub.get_flag("unset");
-                let key = sub
-                    .get_one::<String>("key")
-                    .map(std::string::String::as_str);
-                let value = sub
-                    .get_one::<String>("value")
-                    .map(std::string::String::as_str);
+                let key = sub.get_one::<String>("key").map(String::as_str);
+                let value = sub.get_one::<String>("value").map(String::as_str);
                 cmd_config(key, value, global, list, unset, reporter);
             }
         }

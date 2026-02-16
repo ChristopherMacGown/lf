@@ -27,7 +27,11 @@ pub fn global_path() -> Option<PathBuf> {
     std::env::var("XDG_CONFIG_HOME")
         .ok()
         .map(PathBuf::from)
-        .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config")))
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
         .map(|base| base.join("lf/config.toml"))
 }
 
@@ -161,7 +165,11 @@ fn write_config(path: &Path, cfg: &Config) -> Result<()> {
 }
 
 /// All known config keys with descriptions.
-pub const KNOWN_KEYS: &[(&str, &str)] = &[("default.device", "Default device profile for lf init")];
+pub const KNOWN_KEYS: &[(&str, &str)] = &[
+    ("default.device", "Default device profile for lf init"),
+    ("project.hostname", "Device hostname (default: project name)"),
+    ("project.ip", "USB network IP address (default: 172.16.42.1)"),
+];
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]

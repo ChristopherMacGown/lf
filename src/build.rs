@@ -18,6 +18,74 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Validate that a string is safe to interpolate into a shell command.
+///
+/// Rejects anything containing characters that could enable shell injection
+/// (spaces, quotes, semicolons, backticks, etc.). Build parameters come from
+/// `DeviceProfile` (static) and `find_cross_compile` (filesystem-derived), so
+/// this is defense-in-depth rather than a primary trust boundary.
+pub(crate) fn shell_safe(s: &str) -> Result<&str> {
+    if s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-_./+".contains(&b))
+    {
+        Ok(s)
+    } else {
+        Err(Error::Build(format!(
+            "Unsafe characters in build parameter: {s}"
+        )))
+    }
+}
+
+/// Render a progress bar line.
+///
+/// With a cached total: `  Kernel: [############..................] 40%`
+/// Without (first build): `  Kernel: 234 steps`
+fn render_progress(label: &str, current: u32, total: Option<u32>) -> String {
+    const BAR_WIDTH: u32 = 30;
+
+    match total {
+        Some(total) if total > 0 => {
+            let clamped = current.min(total);
+            // Integer math avoids float casts — values are small enough for u64.
+            let filled =
+                (u64::from(clamped) * u64::from(BAR_WIDTH) / u64::from(total)) as usize;
+            let empty = BAR_WIDTH as usize - filled;
+            let pct = u64::from(clamped) * 100 / u64::from(total);
+            format!(
+                "  {label}: [{}{}] {pct}%",
+                "#".repeat(filled),
+                ".".repeat(empty),
+            )
+        }
+        _ => format!("  {label}: {current} steps"),
+    }
+}
+
+/// Format a duration as human-readable (e.g. "4m 32s", "12s").
+fn format_duration(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Estimated step counts for progress bars. These don't need to be exact —
+/// they just give the user a rough sense of how far along a build is.
+const ESTIMATED_STEPS: &[(&str, u32)] = &[
+    ("Kernel", 2000),
+    ("U-Boot", 800),
+    ("Rootfs", 50),
+];
+
+fn estimated_total(label: &str) -> Option<u32> {
+    ESTIMATED_STEPS
+        .iter()
+        .find(|(l, _)| *l == label)
+        .map(|(_, n)| *n)
+}
+
 /// Run a Docker (or other long-running) command with progress streaming.
 ///
 /// - Verbose mode: inherits stdout/stderr directly (full output).
@@ -41,6 +109,8 @@ pub fn run_with_progress(
         return Ok(());
     }
 
+    let cached_total = estimated_total(label);
+
     // Stream stderr for progress, capture both for error reporting
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
@@ -52,10 +122,26 @@ pub fn run_with_progress(
         .stderr
         .take()
         .ok_or_else(|| Error::Build(format!("{label}: failed to capture stderr")))?;
+
+    // Drain stdout in a background thread to prevent pipe-buffer deadlock.
+    // The OS pipe buffer is small (~64 KB on macOS); if the child fills it
+    // while we only read stderr, both sides block. We only use stdout for
+    // error context, but it must be continuously drained.
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Build(format!("{label}: failed to capture stdout")))?;
+    let stdout_thread = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = io::Read::read_to_end(&mut io::BufReader::new(stdout), &mut buf);
+        buf
+    });
+
     let stderr_reader = io::BufReader::new(stderr);
 
     let mut last_lines: VecDeque<String> = VecDeque::new();
     let mut line_count = 0u32;
+    let start = std::time::Instant::now();
 
     for line in stderr_reader.lines() {
         let Ok(line) = line else { break };
@@ -65,26 +151,24 @@ pub fn run_with_progress(
             last_lines.pop_front();
         }
 
-        // Show a compact progress line: truncate to terminal width
-        let display = if line.len() > 72 {
-            format!("  {label}: {}...", &line[..69])
-        } else {
-            format!("  {label}: {line}")
-        };
-        reporter.progress(&display);
+        reporter.progress(&render_progress(label, line_count, cached_total));
     }
 
-    let output = child
-        .wait_with_output()
+    // Stderr is at EOF — child has closed it. Wait for exit + stdout drain.
+    let status = child
+        .wait()
         .map_err(|e| Error::Build(format!("{label} wait failed: {e}")))?;
+    let stdout_bytes = stdout_thread.join().unwrap_or_else(|_| Vec::new());
 
     if line_count > 0 {
+        let elapsed = format_duration(start.elapsed());
+        reporter.progress(&format!("  {label} built ({line_count} steps, {elapsed})"));
         reporter.progress_done();
     }
 
-    if !output.status.success() {
+    if !status.success() {
         // Include any stdout in error output too
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        let stdout_str = String::from_utf8_lossy(&stdout_bytes);
         for line in stdout_str.lines() {
             last_lines.push_back(line.to_string());
         }
@@ -98,7 +182,7 @@ pub fn run_with_progress(
             .join("\n");
         return Err(Error::Build(format!(
             "{label} failed (exit code {:?}):\n{tail}",
-            output.status.code()
+            status.code()
         )));
     }
 
@@ -383,7 +467,10 @@ pub fn build_firmware_from_package(
 
     // Partition entries get their flash offset from the device profile
     for entry in &partition_entries {
-        let flash_offset = offsets.get(entry.name.as_str()).copied().unwrap_or(0xFFFF_FFFF);
+        let flash_offset = offsets
+            .get(entry.name.as_str())
+            .copied()
+            .unwrap_or(0xFFFF_FFFF);
         rkaf_entries.push((entry.name.clone(), entry.path.clone(), flash_offset));
     }
 
@@ -423,6 +510,38 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
+
+    #[test]
+    fn progress_bar_with_total() {
+        let bar = render_progress("Kernel", 15, Some(30));
+        assert_eq!(bar, "  Kernel: [###############...............] 50%");
+    }
+
+    #[test]
+    fn progress_bar_without_total() {
+        let bar = render_progress("Kernel", 234, None);
+        assert_eq!(bar, "  Kernel: 234 steps");
+    }
+
+    #[test]
+    fn progress_bar_clamped_over_total() {
+        let bar = render_progress("X", 100, Some(50));
+        assert!(bar.contains("100%"));
+        assert!(bar.contains("[##############################]"));
+    }
+
+    #[test]
+    fn format_duration_seconds() {
+        assert_eq!(format_duration(std::time::Duration::from_secs(42)), "42s");
+    }
+
+    #[test]
+    fn format_duration_minutes() {
+        assert_eq!(
+            format_duration(std::time::Duration::from_secs(272)),
+            "4m 32s"
+        );
+    }
 
     #[test]
     fn parse_package_file_basic() {

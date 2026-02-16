@@ -23,7 +23,9 @@ pub struct ProjectConfig {
 #[derive(Debug, Clone, Facet)]
 pub struct ProjectInfo {
     pub name: String,
-    pub device: Option<String>, // Default device for single-device projects
+    pub device: Option<String>,    // Default device for single-device projects
+    pub hostname: Option<String>,  // Device hostname (default: project name)
+    pub ip: Option<String>,        // USB network IP address (default: 172.16.42.1)
 }
 
 #[derive(Debug, Clone, Facet)]
@@ -151,7 +153,11 @@ pub fn load_config(path: &Path) -> Result<ProjectConfig> {
         if let Some(ref p) = kc.prebuilt {
             kc.prebuilt = Some(expand_tilde(p));
         }
-        kc.config_fragments = kc.config_fragments.iter().map(|p| expand_tilde(p)).collect();
+        kc.config_fragments = kc
+            .config_fragments
+            .iter()
+            .map(|p| expand_tilde(p))
+            .collect();
         kc.patches = kc.patches.iter().map(|p| expand_tilde(p)).collect();
     }
 
@@ -163,7 +169,11 @@ pub fn load_config(path: &Path) -> Result<ProjectConfig> {
         if let Some(ref p) = ub.prebuilt {
             ub.prebuilt = Some(expand_tilde(p));
         }
-        ub.config_fragments = ub.config_fragments.iter().map(|p| expand_tilde(p)).collect();
+        ub.config_fragments = ub
+            .config_fragments
+            .iter()
+            .map(|p| expand_tilde(p))
+            .collect();
         ub.patches = ub.patches.iter().map(|p| expand_tilde(p)).collect();
     }
 
@@ -206,6 +216,8 @@ pub fn generate_default_config(project_name: &str, device: &str) -> String {
         r#"[project]
 name = "{project_name}"
 device = "{device}"
+# hostname = "{project_name}"
+# ip = "172.16.42.1"
 
 [sources]
 rkbin = "~/.cache/lf/rkbin"

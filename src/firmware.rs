@@ -16,9 +16,11 @@ fn read_le32(data: &[u8], off: usize) -> Result<u32> {
 }
 
 fn read_cstring(data: &[u8], off: usize, max: usize) -> Result<String> {
-    let slice = data
-        .get(off..off + max)
-        .ok_or_else(|| Error::Firmware(format!("Read string at offset {off} len {max} out of bounds")))?;
+    let slice = data.get(off..off + max).ok_or_else(|| {
+        Error::Firmware(format!(
+            "Read string at offset {off} len {max} out of bounds"
+        ))
+    })?;
     let end = slice.iter().position(|&b| b == 0).unwrap_or(max);
     Ok(String::from_utf8_lossy(&slice[..end]).into_owned())
 }
@@ -111,9 +113,9 @@ fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware> {
 
         let bo = hdr.boot_offset as usize;
         let bs = hdr.boot_size as usize;
-        let boot_end = bo.checked_add(bs).ok_or_else(|| {
-            Error::Firmware("RKFW boot offset + size overflow".to_string())
-        })?;
+        let boot_end = bo
+            .checked_add(bs)
+            .ok_or_else(|| Error::Firmware("RKFW boot offset + size overflow".to_string()))?;
         if boot_end > data.len() {
             return Err(Error::Firmware(
                 "RKFW boot section extends past end of file".to_string(),
@@ -122,9 +124,9 @@ fn parse_firmware_data(data: Vec<u8>) -> Result<Firmware> {
 
         let fo = hdr.fw_offset as usize;
         let fs = hdr.fw_size as usize;
-        let fw_end = fo.checked_add(fs).ok_or_else(|| {
-            Error::Firmware("RKFW firmware offset + size overflow".to_string())
-        })?;
+        let fw_end = fo
+            .checked_add(fs)
+            .ok_or_else(|| Error::Firmware("RKFW firmware offset + size overflow".to_string()))?;
         if fw_end > data.len() {
             return Err(Error::Firmware(
                 "RKFW firmware section extends past end of file".to_string(),

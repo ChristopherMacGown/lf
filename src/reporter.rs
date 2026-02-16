@@ -97,7 +97,9 @@ impl Reporter {
                 let _ = std::io::stdout().flush();
             }
             (Text { .. }, Progress(item)) => {
-                print!("\r{}", item.text());
+                // \x1b[2K erases the entire line so a shorter update doesn't
+                // leave stale characters from the previous progress text.
+                print!("\x1b[2K\r{}", item.text());
                 let _ = std::io::stdout().flush();
             }
             (Text { .. }, ProgressDone) => println!(),

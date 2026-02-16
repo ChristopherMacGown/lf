@@ -7,7 +7,7 @@
 use crate::error::{Error, Result};
 use crate::protocol::rockusb::ROCKCHIP_VID;
 use rusb::{Context, DeviceHandle, UsbContext};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::time::Duration;
 const ADB_CLASS: u8 = 0xFF;
 const ADB_SUBCLASS: u8 = 0x42;
@@ -235,6 +235,11 @@ impl AdbConn<Disconnected> {
 
         // The device may send stale WRTE/CLSE from a prior session before
         // responding with CNXN. Drain until we get it (5 retries = ~10s max).
+        //
+        // IMPORTANT: We must OKAY any stale WRTEs. The device's old code does
+        // a blocking recv_msg() after each WRTE — if we don't respond, the
+        // device blocks and its event loop stalls, consuming messages meant
+        // for new streams.
         for _ in 0..5 {
             let (resp, _) = match self.recv_msg(USB_TIMEOUT) {
                 Ok(r) => r,
@@ -242,9 +247,14 @@ impl AdbConn<Disconnected> {
                 Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
             };
             if resp.command == A_CNXN {
-                // Drain any remaining stale messages with a short timeout
+                // Drain any remaining stale messages with a short timeout.
+                // OKAY stale WRTEs so the device doesn't block.
                 loop {
-                    match self.recv_msg(Duration::from_millis(50)) {
+                    match self.recv_msg(Duration::from_millis(100)) {
+                        Ok((msg, _)) if msg.command == A_WRTE => {
+                            let okay = AdbMsg::new(A_OKAY, 0, msg.arg0, &[]);
+                            let _ = self.send_msg(&okay, &[]);
+                        }
                         Ok((msg, _)) if msg.command != A_CNXN => {}
                         _ => break,
                     }
@@ -257,6 +267,11 @@ impl AdbConn<Disconnected> {
                     epout: self.epout,
                     _state: std::marker::PhantomData,
                 });
+            }
+            // Stale message before CNXN — OKAY any WRTEs
+            if resp.command == A_WRTE {
+                let okay = AdbMsg::new(A_OKAY, 0, resp.arg0, &[]);
+                let _ = self.send_msg(&okay, &[]);
             }
         }
         Err(Error::Protocol(
@@ -345,6 +360,11 @@ impl AdbConn<Connected> {
                         "Device closed stream '{dest}' immediately"
                     )));
                 }
+                // OKAY stale WRTEs so the device doesn't block
+                A_WRTE => {
+                    let okay = AdbMsg::new(A_OKAY, 0, resp.arg0, &[]);
+                    let _ = self.send_msg(&okay, &[]);
+                }
                 _ => {}
             }
         }
@@ -400,8 +420,13 @@ impl AdbConn<Connected> {
                     Err(RecvError::Timeout) => continue,
                     Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
                 };
-                if resp.command == A_OKAY {
+                if resp.command == A_OKAY && resp.arg0 == remote_id {
                     return Ok(());
+                }
+                // OKAY stale WRTEs from other streams
+                if resp.command == A_WRTE && resp.arg0 != remote_id {
+                    let okay = AdbMsg::new(A_OKAY, 0, resp.arg0, &[]);
+                    let _ = self.send_msg(&okay, &[]);
                 }
             }
         };
@@ -438,18 +463,19 @@ impl AdbConn<Connected> {
                 Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
             };
             match resp.command {
-                A_OKAY => continue, // transport-level ack, keep waiting
-                A_WRTE => {
+                A_WRTE if resp.arg0 == remote_id => {
                     // Ack the WRTE
                     let okay = AdbMsg::new(A_OKAY, local_id, remote_id, &[]);
                     self.send_msg(&okay, &[])?;
 
-                    if payload.len() >= 8 {
+                    if payload.len() >= 4 {
                         let tag = &payload[..4];
+                        // OKAY response is just 4 bytes (no length field)
                         if tag == SYNC_OKAY {
                             break;
                         }
-                        if tag == SYNC_FAIL {
+                        // FAIL response has a length + error message
+                        if tag == SYNC_FAIL && payload.len() >= 8 {
                             let err_len = u32::from_le_bytes([
                                 payload[4], payload[5], payload[6], payload[7],
                             ]) as usize;
@@ -463,10 +489,15 @@ impl AdbConn<Connected> {
                         }
                     }
                 }
-                A_CLSE => {
+                // Stale WRTE from another stream — OKAY so device unblocks
+                A_WRTE => {
+                    let okay = AdbMsg::new(A_OKAY, 0, resp.arg0, &[]);
+                    let _ = self.send_msg(&okay, &[]);
+                }
+                A_CLSE if resp.arg0 == remote_id => {
                     return Err(Error::Protocol("Stream closed during push".to_string()));
                 }
-                _ => {}
+                _ => {} // A_OKAY (transport ack), stale CLSE, etc.
             }
         }
 
@@ -517,8 +548,7 @@ impl AdbConn<Connected> {
                 Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
             };
             match resp.command {
-                A_OKAY => continue,
-                A_WRTE => {
+                A_WRTE if resp.arg0 == remote_id => {
                     // Ack the transport WRTE
                     let okay = AdbMsg::new(A_OKAY, local_id, remote_id, &[]);
                     self.send_msg(&okay, &[])?;
@@ -558,10 +588,15 @@ impl AdbConn<Connected> {
                         }
                     }
                 }
-                A_CLSE => {
+                // Stale WRTE from another stream — OKAY so device unblocks
+                A_WRTE => {
+                    let okay = AdbMsg::new(A_OKAY, 0, resp.arg0, &[]);
+                    let _ = self.send_msg(&okay, &[]);
+                }
+                A_CLSE if resp.arg0 == remote_id => {
                     return Err(Error::Protocol("Stream closed during pull".to_string()));
                 }
-                _ => {}
+                _ => {} // A_OKAY (transport ack), stale CLSE, etc.
             }
         }
     }
@@ -582,13 +617,19 @@ impl AdbConn<Connected> {
                 Err(RecvError::Fatal(e)) => return Err(Error::Protocol(e)),
             };
             match msg.command {
-                A_WRTE => {
+                A_WRTE if msg.arg0 == remote_id => {
                     output.extend_from_slice(&payload);
                     let okay = AdbMsg::new(A_OKAY, local_id, remote_id, &[]);
                     self.send_msg(&okay, &[])?;
                 }
-                A_CLSE => break,
-                _ => {}
+                // Stale WRTE from a different stream — OKAY it so the device
+                // doesn't block, but discard the data.
+                A_WRTE => {
+                    let okay = AdbMsg::new(A_OKAY, 0, msg.arg0, &[]);
+                    let _ = self.send_msg(&okay, &[]);
+                }
+                A_CLSE if msg.arg0 == remote_id => break,
+                _ => {} // stale CLSE, A_OKAY, etc.
             }
         }
 
@@ -655,8 +696,6 @@ impl AdbConn<Connected> {
         });
 
         // Main loop: all USB I/O on this thread
-        let stdout = io::stdout();
-        let mut stdout = stdout.lock();
         let mut state = State::Active;
 
         loop {
@@ -708,24 +747,38 @@ impl AdbConn<Connected> {
                     }
                     continue;
                 }
-                Err(RecvError::Fatal(_)) => break,
+                Err(RecvError::Fatal(e)) => {
+                    eprintln!("\r\n[adb: fatal: {e}]");
+                    break;
+                }
             };
 
             match msg.command {
-                A_WRTE => {
-                    let _ = stdout.write_all(&payload);
-                    let _ = stdout.flush();
+                A_WRTE if msg.arg0 == remote_id => {
+                    // Write directly to fd to bypass any Rust buffering
+                    unsafe {
+                        libc::write(
+                            libc::STDOUT_FILENO,
+                            payload.as_ptr().cast(),
+                            payload.len(),
+                        );
+                    }
                     let okay = AdbMsg::new(A_OKAY, local_id, remote_id, &[]);
                     if self.send_msg(&okay, &[]).is_err() {
                         break;
                     }
                 }
-                A_OKAY => {
+                // Stale WRTE from a different stream — OKAY so device unblocks
+                A_WRTE => {
+                    let okay = AdbMsg::new(A_OKAY, 0, msg.arg0, &[]);
+                    let _ = self.send_msg(&okay, &[]);
+                }
+                A_OKAY if msg.arg0 == remote_id => {
                     if matches!(state, State::Pending) {
                         state = State::Active;
                     }
                 }
-                A_CLSE => break,
+                A_CLSE if msg.arg0 == remote_id => break,
                 _ => {}
             }
         }

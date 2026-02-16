@@ -16,26 +16,18 @@ fn generate_alpine_dockerfile(
     scripts: &[PathBuf],
 ) -> String {
     let version = config.version.as_deref().unwrap_or("3.21");
-    let arch = config.arch.as_deref().unwrap_or("armv7");
 
-    // Map arch to Alpine arch names
-    let _alpine_arch = match arch {
-        "armv7" | "armhf" | "arm" => "armv7",
-        _ => arch,
-    };
-
-    let mut dockerfile = format!(
-        "FROM alpine:{version}\n\n\
-         # Install base packages\n\
-         RUN apk add --no-cache \\\n"
-    );
+    let mut dockerfile = format!("FROM alpine:{version}\n");
 
     // Add packages
-    for (i, pkg) in config.packages.iter().enumerate() {
-        if i == config.packages.len() - 1 {
-            let _ = writeln!(dockerfile, "    {pkg}");
-        } else {
-            let _ = writeln!(dockerfile, "    {pkg} \\");
+    if !config.packages.is_empty() {
+        dockerfile.push_str("\n# Install base packages\nRUN apk add --no-cache \\\n");
+        for (i, pkg) in config.packages.iter().enumerate() {
+            if i == config.packages.len() - 1 {
+                let _ = writeln!(dockerfile, "    {pkg}");
+            } else {
+                let _ = writeln!(dockerfile, "    {pkg} \\");
+            }
         }
     }
 
@@ -118,25 +110,28 @@ fn generate_ubuntu_dockerfile(
     scripts: &[PathBuf],
 ) -> String {
     let version = config.version.as_deref().unwrap_or("22.04");
-    let _arch = config.arch.as_deref().unwrap_or("armhf");
 
     let mut dockerfile = format!(
         "FROM ubuntu:{version}\n\n\
          # Set non-interactive frontend\n\
-         ENV DEBIAN_FRONTEND=noninteractive\n\n\
-         # Update and install base packages\n\
-         RUN apt-get update && apt-get install -y \\\n"
+         ENV DEBIAN_FRONTEND=noninteractive\n"
     );
 
     // Add packages
-    for (i, pkg) in config.packages.iter().enumerate() {
-        if i == config.packages.len() - 1 {
-            let _ = writeln!(dockerfile, "    {pkg} && \\");
-        } else {
-            let _ = writeln!(dockerfile, "    {pkg} \\");
+    if !config.packages.is_empty() {
+        dockerfile.push_str(
+            "\n# Update and install base packages\n\
+             RUN apt-get update && apt-get install -y \\\n",
+        );
+        for (i, pkg) in config.packages.iter().enumerate() {
+            if i == config.packages.len() - 1 {
+                let _ = writeln!(dockerfile, "    {pkg} && \\");
+            } else {
+                let _ = writeln!(dockerfile, "    {pkg} \\");
+            }
         }
+        dockerfile.push_str("    apt-get clean && \\\n    rm -rf /var/lib/apt/lists/*\n");
     }
-    dockerfile.push_str("    apt-get clean && \\\n    rm -rf /var/lib/apt/lists/*\n");
 
     // Remove unwanted packages
     if !config.remove.is_empty() {
@@ -388,9 +383,15 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
             })?;
             #[cfg(not(unix))]
             {
-                // On non-Unix, copy the target file instead of creating a symlink
-                if link_target.is_file() {
-                    fs::copy(&link_target, &target_path)
+                // On non-Unix, copy the target file instead of creating a symlink.
+                // read_link returns a relative path, so resolve against the symlink's parent.
+                let resolved = if link_target.is_relative() {
+                    entry_path.parent().unwrap_or(src).join(&link_target)
+                } else {
+                    link_target
+                };
+                if resolved.is_file() {
+                    fs::copy(&resolved, &target_path)
                         .map_err(|e| Error::Build(format!("Failed to copy symlink target: {e}")))?;
                 }
             }

@@ -779,11 +779,23 @@ pub fn build_idblock(
     let ddr_aligned = align_up(ddr_data.len(), DATA_ALIGNMENT);
     let spl_aligned = align_up(spl_data.len(), DATA_ALIGNMENT);
 
-    let ddr_sectors = ddr_aligned / 512;
-    let spl_sectors = spl_aligned / 512;
+    let ddr_sectors = u16::try_from(ddr_aligned / 512).map_err(|_| {
+        Error::Build(format!(
+            "DDR blob too large: {} bytes exceeds idblock sector limit",
+            ddr_data.len()
+        ))
+    })?;
+    let spl_sectors = u16::try_from(spl_aligned / 512).map_err(|_| {
+        Error::Build(format!(
+            "SPL blob too large: {} bytes exceeds idblock sector limit",
+            spl_data.len()
+        ))
+    })?;
 
     let ddr_offset_sectors = IDB_HEADER_SECTORS;
-    let spl_offset_sectors = ddr_offset_sectors + ddr_sectors as u16;
+    let spl_offset_sectors = ddr_offset_sectors.checked_add(ddr_sectors).ok_or_else(|| {
+        Error::Build("DDR blob too large: sector offset overflows u16".to_string())
+    })?;
 
     let total_size = (IDB_HEADER_SECTORS as usize * 512) + ddr_aligned + spl_aligned;
     let mut buf = vec![0u8; total_size];
@@ -812,11 +824,10 @@ pub fn build_idblock(
     buf[0x0C..0x10].copy_from_slice(&1u32.to_le_bytes());
 
     // Entry 1: DDR blob
-    #[allow(clippy::cast_possible_truncation)] // Safe: sector counts fit u16 for firmware blobs
     {
         let e1 = IDB_ENTRIES_OFFSET;
         buf[e1..e1 + 2].copy_from_slice(&ddr_offset_sectors.to_le_bytes());
-        buf[e1 + 2..e1 + 4].copy_from_slice(&(ddr_sectors as u16).to_le_bytes());
+        buf[e1 + 2..e1 + 4].copy_from_slice(&ddr_sectors.to_le_bytes());
         buf[e1 + 4..e1 + 8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // flag
         // bytes e1+8..e1+12: reserved (0)
         buf[e1 + 12..e1 + 16].copy_from_slice(&1u32.to_le_bytes()); // index
@@ -826,7 +837,7 @@ pub fn build_idblock(
         // Entry 2: SPL blob
         let e2 = e1 + IDB_ENTRY_SIZE;
         buf[e2..e2 + 2].copy_from_slice(&spl_offset_sectors.to_le_bytes());
-        buf[e2 + 2..e2 + 4].copy_from_slice(&(spl_sectors as u16).to_le_bytes());
+        buf[e2 + 2..e2 + 4].copy_from_slice(&spl_sectors.to_le_bytes());
         buf[e2 + 4..e2 + 8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // flag
         // bytes e2+8..e2+12: reserved (0)
         buf[e2 + 12..e2 + 16].copy_from_slice(&2u32.to_le_bytes()); // index

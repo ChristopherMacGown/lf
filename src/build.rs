@@ -12,6 +12,7 @@ pub mod uboot;
 use crate::error::{Error, Result};
 use crate::firmware::{RKAF_ENTRY_SIZE, RKAF_HEADER_SIZE, RKFW_HEADER_SIZE};
 use crate::reporter::Reporter;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -53,15 +54,15 @@ pub fn run_with_progress(
         .ok_or_else(|| Error::Build(format!("{label}: failed to capture stderr")))?;
     let stderr_reader = io::BufReader::new(stderr);
 
-    let mut last_lines: Vec<String> = Vec::new();
+    let mut last_lines: VecDeque<String> = VecDeque::new();
     let mut line_count = 0u32;
 
     for line in stderr_reader.lines() {
         let Ok(line) = line else { break };
         line_count += 1;
-        last_lines.push(line.clone());
+        last_lines.push_back(line.clone());
         if last_lines.len() > 30 {
-            last_lines.remove(0);
+            last_lines.pop_front();
         }
 
         // Show a compact progress line: truncate to terminal width
@@ -85,7 +86,7 @@ pub fn run_with_progress(
         // Include any stdout in error output too
         let stdout_str = String::from_utf8_lossy(&output.stdout);
         for line in stdout_str.lines() {
-            last_lines.push(line.to_string());
+            last_lines.push_back(line.to_string());
         }
         let tail = last_lines
             .iter()
@@ -157,7 +158,7 @@ pub fn build_rkaf(
     let mut data_offsets = Vec::new();
     let mut current_offset = data_start;
 
-    for (_name, path, _) in entries {
+    for (name, path, _) in entries {
         let full_path = base_dir.join(path);
         let data = fs::read(&full_path)
             .map_err(|e| Error::Build(format!("Failed to read {}: {e}", path.display())))?;
@@ -168,7 +169,11 @@ pub fn build_rkaf(
             ))
         })?;
         data_offsets.push(offset_u32);
-        current_offset += data.len();
+        current_offset = current_offset.checked_add(data.len()).ok_or_else(|| {
+            Error::Build(format!(
+                "Firmware too large: total size overflows at partition '{name}'"
+            ))
+        })?;
         partition_data.push(data);
     }
 
@@ -342,7 +347,7 @@ pub fn build_firmware_from_package(
     model: &str,
     manufacturer: &str,
     chip_type: u32,
-    partition_offsets: Option<&std::collections::HashMap<String, u32>>,
+    partition_offsets: Option<&HashMap<&str, u32>>,
 ) -> Result<Vec<u8>> {
     let entries = parse_package_file(package_file)?;
 
@@ -363,25 +368,22 @@ pub fn build_firmware_from_package(
     let mut rkaf_entries = Vec::new();
 
     // Default offsets if no device profile provided (RV1106 SPI-NAND layout)
-    let default_offsets: std::collections::HashMap<String, u32> = [
-        ("env".to_string(), 0x0000_0000),
-        ("idblock".to_string(), 0x0000_0200),
-        ("uboot".to_string(), 0x0000_0400),
-        ("vnvm".to_string(), 0x0000_0800),
-        ("boot".to_string(), 0x0000_0A00),
-        ("oem".to_string(), 0x0000_2A00),
-        ("userdata".to_string(), 0x0001_1A00),
-        ("rootfs".to_string(), 0x0001_6A00),
-    ]
-    .iter()
-    .cloned()
-    .collect();
+    let default_offsets = HashMap::from([
+        ("env", 0x0000_0000),
+        ("idblock", 0x0000_0200),
+        ("uboot", 0x0000_0400),
+        ("vnvm", 0x0000_0800),
+        ("boot", 0x0000_0A00),
+        ("oem", 0x0000_2A00),
+        ("userdata", 0x0001_1A00),
+        ("rootfs", 0x0001_6A00),
+    ]);
 
     let offsets = partition_offsets.unwrap_or(&default_offsets);
 
     // Partition entries get their flash offset from the device profile
     for entry in &partition_entries {
-        let flash_offset = offsets.get(&entry.name).copied().unwrap_or(0xFFFF_FFFF);
+        let flash_offset = offsets.get(entry.name.as_str()).copied().unwrap_or(0xFFFF_FFFF);
         rkaf_entries.push((entry.name.clone(), entry.path.clone(), flash_offset));
     }
 

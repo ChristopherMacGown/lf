@@ -121,7 +121,7 @@ pub fn generate_env_txt(profile: &DeviceProfile, extra_vars: &[(String, String)]
             lines.push("fdt_addr_r=0x00c00000".to_string());
             lines.push("kernel_addr_r=0x00008000".to_string());
             lines.push("kernel_addr_c=0x00808000".to_string());
-            lines.push("ramdisk_addr_r=0x000e00000".to_string());
+            lines.push("ramdisk_addr_r=0x0e000000".to_string());
             lines.push("scriptaddr=0x00b00000".to_string());
             lines.push("pxefile_addr_r=0x00c00000".to_string());
         }
@@ -230,6 +230,7 @@ mod tests {
         // Memory layout addresses for FIT placeholder resolution
         assert!(env.contains("fdt_addr_r=0x00c00000"));
         assert!(env.contains("kernel_addr_r=0x00008000"));
+        assert!(env.contains("ramdisk_addr_r=0x0e000000"));
     }
 
     #[test]

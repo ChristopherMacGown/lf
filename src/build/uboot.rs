@@ -285,7 +285,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
     // Write Dockerfile to stdin, then drop to close the pipe
     if let Some(ref mut stdin) = child.stdin {
-        let _ = stdin.write_all(dockerfile.as_bytes());
+        stdin.write_all(dockerfile.as_bytes()).map_err(|e| {
+            Error::Build(format!("Failed to write Dockerfile to docker stdin: {e}"))
+        })?;
     }
     child.stdin.take(); // close stdin so docker reads EOF
 

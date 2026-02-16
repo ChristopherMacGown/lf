@@ -57,6 +57,13 @@ pub fn build_fit_image(kernel_data: &[u8], dtb_data: &[u8]) -> Result<Vec<u8>> {
         &kernel_hash,
         &dtb_hash,
     )?;
+    debug_assert_eq!(
+        fdt.len(),
+        dummy.len(),
+        "FDT size changed between passes ({} vs {}); data-position assumption violated",
+        fdt.len(),
+        dummy.len()
+    );
 
     // Assemble: FDT + padding + DTB + padding + kernel
     let total_size = kernel_pos + kernel_data.len();
@@ -203,11 +210,12 @@ fn write_image_node(
     }
 
     // External data reference (replaces inline "data" property)
-    #[allow(clippy::cast_possible_truncation)]
-    {
-        fdt_try!(fdt.property_u32("data-position", data_pos as u32))?;
-        fdt_try!(fdt.property_u32("data-size", data_size as u32))?;
-    }
+    let pos_u32 = u32::try_from(data_pos)
+        .map_err(|_| Error::Build(format!("FIT: data-position {data_pos} exceeds u32")))?;
+    let size_u32 = u32::try_from(data_size)
+        .map_err(|_| Error::Build(format!("FIT: data-size {data_size} exceeds u32")))?;
+    fdt_try!(fdt.property_u32("data-position", pos_u32))?;
+    fdt_try!(fdt.property_u32("data-size", size_u32))?;
 
     // Hash subnode
     let hash_node = fdt_try!(fdt.begin_node("hash"))?;

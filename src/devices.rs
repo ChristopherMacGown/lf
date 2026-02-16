@@ -348,11 +348,11 @@ pub fn rkfw_chip_type(profile: &DeviceProfile) -> u32 {
 }
 
 /// Build a partition name -> sector offset map for a device
-pub fn partition_map(profile: &DeviceProfile) -> HashMap<String, u32> {
+pub fn partition_map(profile: &DeviceProfile) -> HashMap<&'static str, u32> {
     profile
         .partitions
         .iter()
-        .map(|p| (p.name.to_string(), p.sector_offset))
+        .map(|p| (p.name, p.sector_offset))
         .collect()
 }
 

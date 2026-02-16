@@ -109,7 +109,14 @@ fn gen_cbw_tag() -> u32 {
     rand::random::<u32>()
 }
 
-/// Build a 31-byte CBW. Mixed endianness per spec.
+/// Build a 31-byte CBW. Rockchip-specific mixed endianness.
+///
+/// Standard USB Mass Storage uses little-endian for all CBW/CSW fields,
+/// but Rockchip bootrom and loader use big-endian for the tag field and
+/// CDB address/size. The signature is written as raw ASCII bytes ("USBC")
+/// and matched via `CSW_SIGNATURE` which uses `from_le_bytes` paired with
+/// `from_be_bytes` in `parse_csw` — this is intentional and matches the
+/// Rockchip reference implementation (rkdeveloptool/RKComm.cpp).
 fn build_cbw(
     tag: u32,
     data_len: u32,
@@ -147,6 +154,8 @@ fn build_cbw(
 }
 
 /// Parse a 13-byte CSW, validate signature and tag.
+///
+/// Uses big-endian reads to match the Rockchip convention (see `build_cbw`).
 fn parse_csw(buf: &[u8; 13], expected_tag: u32) -> Result<u8> {
     let sig = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
     if sig != CSW_SIGNATURE {
@@ -306,7 +315,14 @@ impl Device<Maskrom> {
         index: usize,
         reporter: &Reporter,
     ) -> Result<()> {
-        let entry_off = table_offset + index * entry_size;
+        let entry_off = index
+            .checked_mul(entry_size)
+            .and_then(|v| v.checked_add(table_offset))
+            .ok_or_else(|| {
+                Error::Protocol(format!(
+                    "0x{code:04x} entry {index} offset arithmetic overflow"
+                ))
+            })?;
         if entry_off + 57 > boot_data.len() {
             return Err(Error::Protocol(format!(
                 "0x{code:04x} entry {index} extends past boot data"
@@ -322,7 +338,12 @@ impl Device<Maskrom> {
         if data_size == 0 {
             return Ok(());
         }
-        if data_offset + data_size > boot_data.len() {
+        let data_end = data_offset.checked_add(data_size).ok_or_else(|| {
+            Error::Protocol(format!(
+                "0x{code:04x} entry {index} data offset+size overflow"
+            ))
+        })?;
+        if data_end > boot_data.len() {
             return Err(Error::Protocol(format!(
                 "0x{code:04x} entry {index} data extends past boot data"
             )));
@@ -535,9 +556,12 @@ impl Device<Loader> {
 
     /// Read sectors from flash. Automatically chunks to `MAX_LBA_SECTORS`.
     pub fn read_lba(&self, sector: u32, total_sectors: u32) -> Result<Vec<u8>> {
-        #[allow(clippy::cast_possible_truncation)]
-        // Accepts truncation on platforms with <4GB address space
-        let mut result = Vec::with_capacity(total_sectors as usize * 512);
+        let capacity = (total_sectors as usize).checked_mul(512).ok_or_else(|| {
+            Error::Protocol(format!(
+                "Read too large: {total_sectors} sectors exceeds address space"
+            ))
+        })?;
+        let mut result = Vec::with_capacity(capacity);
         let mut remaining = total_sectors;
         let mut addr = sector;
         while remaining > 0 {
@@ -595,15 +619,17 @@ impl Device<Loader> {
         let mut written: u32 = 0;
         let mut addr = sector;
         let mut offset = 0usize;
+        let max_chunk_bytes = usize::from(MAX_LBA_SECTORS) * 512;
+        let mut chunk = vec![0u8; max_chunk_bytes];
         while written < total_sectors {
             #[allow(clippy::cast_possible_truncation)]
             // Safe: min with MAX_LBA_SECTORS (16384) which fits in u16
             let n = std::cmp::min(u32::from(MAX_LBA_SECTORS), total_sectors - written) as u16;
             let byte_len = usize::from(n) * 512;
             let end = std::cmp::min(offset + byte_len, data.len());
-            let mut chunk = vec![0u8; byte_len];
+            chunk[..byte_len].fill(0);
             chunk[..end - offset].copy_from_slice(&data[offset..end]);
-            self.write_lba_raw(addr, n, &chunk)?;
+            self.write_lba_raw(addr, n, &chunk[..byte_len])?;
             written += u32::from(n);
             addr += u32::from(n);
             offset += byte_len;
@@ -672,9 +698,12 @@ impl Device<Loader> {
     pub fn vs_write(&self, index: u16, vs_type: u16, data: &[u8]) -> Result<()> {
         let tag = gen_cbw_tag();
         let address = (u32::from(index) << 16) | u32::from(vs_type);
-        #[allow(clippy::cast_possible_truncation)]
-        // Safe: vendor storage regions are small (typically < 1KB)
-        let len = data.len() as u16;
+        let len = u16::try_from(data.len()).map_err(|_| {
+            Error::Protocol(format!(
+                "Vendor storage write too large: {} bytes exceeds u16 maximum",
+                data.len()
+            ))
+        })?;
         let cbw = build_cbw(tag, u32::from(len), FLAG_OUT, 10, 0x26, 0x00, address, len);
         let status = self.execute_write(&cbw, tag, data)?;
         if status != 0 {

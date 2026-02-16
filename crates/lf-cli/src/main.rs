@@ -796,7 +796,7 @@ fn cmd_build_project(
 
         if device_profile.boot_medium == devices::BootMedium::SpiNand {
             reporter.verbose("Converting to UBI format...");
-            if let Err(e) = rootfs::build_rootfs_img(&rootfs_tarball, &rootfs_img, device_profile) {
+            if let Err(e) = rootfs::build_rootfs_img(&rootfs_tarball, &rootfs_img, device_profile, reporter) {
                 die_err(&e);
             }
         } else {
@@ -1339,7 +1339,7 @@ fn cmd_build_rootfs(source: &str, device_name: &str, output: &str, reporter: &Re
     ));
     reporter.status(&format!("  Source: {source}"));
 
-    if let Err(e) = rootfs::build_rootfs_img(source_path, output_path, device) {
+    if let Err(e) = rootfs::build_rootfs_img(source_path, output_path, device, reporter) {
         die_err(&e);
     }
 

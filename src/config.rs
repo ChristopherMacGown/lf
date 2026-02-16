@@ -21,11 +21,14 @@ pub struct ConfigDefault {
     pub device: Option<String>,
 }
 
-/// Return the global config path (~/.config/lf/config.toml).
+/// Return the global config path ($XDG_CONFIG_HOME/lf/config.toml,
+/// falling back to ~/.config/lf/config.toml).
 pub fn global_path() -> Option<PathBuf> {
-    std::env::var("HOME")
+    std::env::var("XDG_CONFIG_HOME")
         .ok()
-        .map(|h| PathBuf::from(h).join(".config/lf/config.toml"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config")))
+        .map(|base| base.join("lf/config.toml"))
 }
 
 /// Return the local config path (.lf/config.toml in the project root).
@@ -146,7 +149,9 @@ fn write_config(path: &Path, cfg: &Config) -> Result<()> {
     if let Some(ref v) = cfg.default.device {
         use std::fmt::Write;
         out.push_str("[default]\n");
-        let _ = writeln!(out, "device = \"{v}\"");
+        // Escape backslashes and double-quotes for valid TOML string values
+        let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = writeln!(out, "device = \"{escaped}\"");
     }
 
     std::fs::write(path, &out)

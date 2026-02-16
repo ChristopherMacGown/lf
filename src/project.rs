@@ -151,6 +151,36 @@ pub fn load_config(path: &Path) -> Result<ProjectConfig> {
         if let Some(ref p) = kc.prebuilt {
             kc.prebuilt = Some(expand_tilde(p));
         }
+        kc.config_fragments = kc.config_fragments.iter().map(|p| expand_tilde(p)).collect();
+        kc.patches = kc.patches.iter().map(|p| expand_tilde(p)).collect();
+    }
+
+    // Expand ~ in uboot config paths
+    if let Some(ref mut ub) = config.uboot {
+        if let Some(ref p) = ub.path {
+            ub.path = Some(expand_tilde(p));
+        }
+        if let Some(ref p) = ub.prebuilt {
+            ub.prebuilt = Some(expand_tilde(p));
+        }
+        ub.config_fragments = ub.config_fragments.iter().map(|p| expand_tilde(p)).collect();
+        ub.patches = ub.patches.iter().map(|p| expand_tilde(p)).collect();
+    }
+
+    // Expand ~ in rootfs config paths
+    for rc in config.rootfs.values_mut() {
+        if let Some(ref p) = rc.overlay {
+            rc.overlay = Some(expand_tilde(p));
+        }
+        rc.scripts = rc.scripts.iter().map(|p| expand_tilde(p)).collect();
+    }
+
+    // Expand ~ in build config paths
+    if let Some(ref p) = config.build.output {
+        config.build.output = Some(expand_tilde(p));
+    }
+    if let Some(ref p) = config.build.build_dir {
+        config.build.build_dir = Some(expand_tilde(p));
     }
 
     Ok(config)
@@ -247,11 +277,10 @@ fn extract_sections(text: &str) -> Vec<TemplateSection> {
             if let Some(header) = current_header.take() {
                 sections.push(TemplateSection {
                     header,
-                    body: current_body.clone(),
+                    body: std::mem::take(&mut current_body),
                 });
             }
             current_header = Some(trimmed.to_string());
-            current_body.clear();
         } else if current_header.is_some() {
             current_body.push_str(line);
             current_body.push('\n');

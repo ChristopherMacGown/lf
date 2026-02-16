@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 
 use crate::devices::DeviceProfile;
+use crate::reporter::Reporter;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -23,7 +24,7 @@ const fn get_rootfs_max_leb_count(profile: &DeviceProfile) -> u32 {
 
 /// Check if native mkfs.ubifs is available
 fn has_native_ubifs_tools() -> bool {
-    Command::new("mkfs.ubifs").arg("--help").output().is_ok()
+    Command::new("mkfs.ubifs").arg("--version").status().is_ok()
 }
 
 /// Build UBIFS image from directory
@@ -60,9 +61,11 @@ pub fn build_ubifs(source_dir: &Path, output_path: &Path, max_leb_count: u32) ->
 
 /// Build UBI image wrapping UBIFS
 pub fn build_ubi(ubifs_path: &Path, output_path: &Path, vol_name: &str) -> Result<()> {
-    // Create ubinize config
-    let temp_dir = std::env::temp_dir();
-    let ubinize_cfg = temp_dir.join("lf_ubinize.cfg");
+    // Create ubinize config in a unique temp directory (avoids races between
+    // concurrent builds that would clobber a fixed-name temp file).
+    let temp_dir = TempDir::new()
+        .map_err(|e| Error::Build(format!("Failed to create temp directory: {e}")))?;
+    let ubinize_cfg = temp_dir.path().join("ubinize.cfg");
 
     let config = format!(
         "[ubifs]\n\
@@ -102,8 +105,7 @@ pub fn build_ubi(ubifs_path: &Path, output_path: &Path, vol_name: &str) -> Resul
         return Err(Error::Build(format!("ubinize failed: {stderr}")));
     }
 
-    // Clean up temp file
-    let _ = fs::remove_file(ubinize_cfg);
+    // temp_dir auto-cleans on drop
 
     Ok(())
 }
@@ -214,7 +216,12 @@ image=/work/rootfs.ubifs\\n' > /work/ubinize.cfg && \
 
 /// Build complete rootfs.img from tarball or directory.
 /// Uses native mtd-utils if available, otherwise falls back to Docker.
-pub fn build_rootfs_img(source: &Path, output_path: &Path, profile: &DeviceProfile) -> Result<()> {
+pub fn build_rootfs_img(
+    source: &Path,
+    output_path: &Path,
+    profile: &DeviceProfile,
+    reporter: &Reporter,
+) -> Result<()> {
     if has_native_ubifs_tools() {
         // Native path: extract, mkfs.ubifs, ubinize
         let temp_dir = TempDir::new()
@@ -225,7 +232,7 @@ pub fn build_rootfs_img(source: &Path, output_path: &Path, profile: &DeviceProfi
         let source_dir = if source.extension().and_then(|s| s.to_str()) == Some("gz")
             || source.extension().and_then(|s| s.to_str()) == Some("tar")
         {
-            println!("Extracting tarball...");
+            reporter.status("Extracting tarball...");
             extract_tarball(source, &extract_dir)?;
             extract_dir
         } else if source.is_dir() {
@@ -237,15 +244,15 @@ pub fn build_rootfs_img(source: &Path, output_path: &Path, profile: &DeviceProfi
             )));
         };
 
-        println!("Building UBIFS image...");
+        reporter.status("Building UBIFS image...");
         let max_leb = get_rootfs_max_leb_count(profile);
         build_ubifs(&source_dir, &ubifs_path, max_leb)?;
 
-        println!("Building UBI container...");
+        reporter.status("Building UBI container...");
         build_ubi(&ubifs_path, output_path, "rootfs")?;
     } else {
         // Docker fallback
-        println!("mkfs.ubifs not found, using Docker for UBI build...");
+        reporter.status("mkfs.ubifs not found, using Docker for UBI build...");
         build_rootfs_img_docker(source, output_path, profile)?;
     }
 

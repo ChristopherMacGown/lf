@@ -51,11 +51,17 @@ struct AdbMsg {
 
 impl AdbMsg {
     fn new(command: u32, arg0: u32, arg1: u32, data: &[u8]) -> Self {
+        debug_assert!(
+            data.len() <= MAX_PAYLOAD as usize,
+            "ADB payload {} exceeds MAX_PAYLOAD {MAX_PAYLOAD}",
+            data.len()
+        );
         let checksum = data
             .iter()
             .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)));
         #[allow(clippy::cast_possible_truncation)]
-        // Safe: ADB protocol limits payload to MAX_PAYLOAD (4096)
+        // Safe: ADB protocol limits payload to MAX_PAYLOAD (4096);
+        // caller-enforced, checked by debug_assert above.
         Self {
             command,
             arg0,
@@ -475,11 +481,13 @@ impl AdbConn<Connected> {
     ///
     /// Opens a "sync:" stream, sends RECV with the remote path, then
     /// reads DATA chunks until DONE. Returns the file contents.
+    /// Fails if the file exceeds 64 MB to prevent unbounded memory growth.
     pub fn pull_file(&self, remote_path: &str) -> Result<Vec<u8>> {
         const SYNC_RECV: &[u8; 4] = b"RECV";
         const SYNC_DATA: &[u8; 4] = b"DATA";
         const SYNC_DONE: &[u8; 4] = b"DONE";
         const SYNC_FAIL: &[u8; 4] = b"FAIL";
+        const MAX_FILE_SIZE: usize = 64 * 1024 * 1024; // 64 MB
 
         let (local_id, remote_id) = self.open_stream("sync:")?;
 
@@ -530,6 +538,11 @@ impl AdbConn<Connected> {
                         if tag == SYNC_DATA {
                             let end = (pos + len).min(payload.len());
                             file_data.extend_from_slice(&payload[pos..end]);
+                            if file_data.len() > MAX_FILE_SIZE {
+                                return Err(Error::Protocol(format!(
+                                    "ADB pull aborted: file exceeds {MAX_FILE_SIZE} byte limit"
+                                )));
+                            }
                             pos = end;
                         } else if tag == SYNC_DONE {
                             // Close stream and return

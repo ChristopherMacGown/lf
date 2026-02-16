@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use crate::error::{Error, Result};
 use crate::firmware::{Firmware, FirmwareEntry};
-use crate::reporter::{Msg, Report, Reportable, Reporter};
+use crate::reporter::{json_escape, Msg, Report, Reportable, Reporter};
 use crate::protocol::rockusb::{Device, FlashInfo, Loader};
 
 /// Options controlling flash behaviour.
@@ -54,7 +54,7 @@ impl Reportable for PlanEntry<'_> {
         Some(
             format!(
                 "{{\"event\":\"plan\",\"name\":\"{}\",\"offset\":{},\"sectors\":{},\"bytes\":{}}}",
-                self.name, self.flash_offset, self.sectors, self.data_size
+                json_escape(self.name), self.flash_offset, self.sectors, self.data_size
             )
             .into(),
         )
@@ -74,7 +74,7 @@ impl Reportable for PartitionSkip<'_> {
         Some(
             format!(
                 "{{\"event\":\"skip\",\"name\":\"{}\",\"reason\":\"unchanged\"}}",
-                self.name
+                json_escape(self.name)
             )
             .into(),
         )
@@ -153,7 +153,7 @@ impl Reportable for PartitionDone<'_> {
         Some(
             format!(
                 "{{\"event\":\"write\",\"name\":\"{}\",\"offset\":{},\"sectors\":{},\"bytes\":{},\"verified\":true}}",
-                self.name, self.flash_offset, self.sectors, self.data_size
+                json_escape(self.name), self.flash_offset, self.sectors, self.data_size
             )
             .into(),
         )
@@ -222,15 +222,14 @@ fn write_partition(
         let blk_size = u32::from(flash_info.block_size);
         let start_block = entry.flash_offset / blk_size;
         let block_count = partition_sectors.div_ceil(blk_size);
-        let erase_name = entry.name.clone();
         reporter.report(Report::Progress(&EraseProgress {
-            name: &erase_name,
+            name: &entry.name,
             erased: 0,
             total: block_count,
         }));
         dev.erase_blocks(start_block, block_count)?;
         reporter.report(Report::Progress(&EraseProgress {
-            name: &erase_name,
+            name: &entry.name,
             erased: block_count,
             total: block_count,
         }));
@@ -238,10 +237,9 @@ fn write_partition(
     }
 
     // Write with progress (chunking handled by write_lba)
-    let name = entry.name.clone();
     dev.write_lba(entry.flash_offset, &buf, |written, total| {
         reporter.report(Report::Progress(&WriteProgress {
-            name: &name,
+            name: &entry.name,
             written,
             total,
         }));

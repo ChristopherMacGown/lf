@@ -5,9 +5,31 @@
 // based on its `OutputMode` (text/json/quiet).
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::Write;
 
 use crate::error::Error;
+
+/// Escape a string for safe inclusion in a JSON string value.
+/// Handles backslash, double-quote, and control characters (U+0000..U+001F).
+#[must_use]
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// Content provider for reporter events.
 /// Domain modules implement this on their own event structs.
@@ -95,7 +117,7 @@ impl Reporter {
             (Json, Error(e)) => {
                 println!(
                     "{{\"event\":\"error\",\"message\":\"{}\"}}",
-                    e.to_string().replace('"', "\\\"")
+                    json_escape(&e.to_string())
                 );
             }
 
@@ -270,5 +292,24 @@ mod tests {
     fn format_serial_without_color() {
         let s = format_serial("abc123", 3, false);
         assert_eq!(s, "abc123");
+    }
+
+    #[test]
+    fn json_escape_plain() {
+        assert_eq!(json_escape("hello"), "hello");
+    }
+
+    #[test]
+    fn json_escape_special_chars() {
+        assert_eq!(json_escape(r#"a"b\c"#), r#"a\"b\\c"#);
+        assert_eq!(json_escape("line1\nline2"), r"line1\nline2");
+        assert_eq!(json_escape("tab\there"), r"tab\there");
+        assert_eq!(json_escape("cr\rhere"), r"cr\rhere");
+    }
+
+    #[test]
+    fn json_escape_control_chars() {
+        assert_eq!(json_escape("\x00"), r"\u0000");
+        assert_eq!(json_escape("\x1f"), r"\u001f");
     }
 }

@@ -1,37 +1,12 @@
 [workspace]
-members = [".", "vendor-helper"]
+members = [".", "crates/lf-cli", "crates/lf-device-helper"]
+default-members = [".", "crates/lf-cli"]
 
-[package]
-name = "lf"
-version = "0.1.0"
-edition = "2024"
-
-[features]
-default = ["adb-vendor"]
-adb-vendor = []
-
-[dependencies]
-libc = "0.2"
-rand = "0.10.0"
-clap = { version = "4", features = ["env"] }
-clap_complete = "4"
-rusb = "0.9"
-jiff = "0.2"
-facet = "0.43"
-facet-toml = "0.43"
-tempfile = "3"
-facet-json = "0.43"
-sha2 = "0.10.9"
-vm-fdt = "0.3"
-
-[dev-dependencies]
-
-
-[lints.rust]
+[workspace.lints.rust]
 missing_docs = "deny"
 rust_2018_idioms = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 # Pedantic lints
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
@@ -50,21 +25,31 @@ or_fun_call = "deny"
 large_stack_arrays = "warn"
 manual_let_else = "deny"
 option_if_let_else = "deny"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
 
 # restrict
 exhaustive_enums = "warn"
 empty_structs_with_brackets = "deny"
 empty_enum_variants_with_brackets = "deny"
 
-# # Allow some pedantic lints that are too noisy or not applicable
-# must_use_candidate = "allow"
-# missing_errors_doc = "deny"
-# missing_panics_doc = "deny"
-# module_name_repetitions = "deny"
-# # Deny some important lints
-# unwrap_used = "deny"
-# expect_used = "deny"
-# # Performance
-# large_stack_arrays = "warn"
-# # Style
-# map_unwrap_or = "warn"
+[package]
+name = "lf"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libc = "0.2"
+rand = "0.10.0"
+rusb = "0.9"
+jiff = "0.2"
+facet = "0.43"
+facet-toml = "0.43"
+tempfile = "3"
+sha2 = "0.10.9"
+vm-fdt = "0.3"
+
+[dev-dependencies]
+
+[lints]
+workspace = true

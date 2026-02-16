@@ -1,8 +1,12 @@
 // Firmware image building (RKAF packing + RKFW wrapping)
 
 pub mod docker;
+pub mod env;
 pub mod fit;
 pub mod kernel;
+pub mod loader;
+pub mod overlay;
+pub mod rootfs;
 pub mod uboot;
 
 use crate::error::{Error, Result};
@@ -360,14 +364,14 @@ pub fn build_firmware_from_package(
 
     // Default offsets if no device profile provided (RV1106 SPI-NAND layout)
     let default_offsets: std::collections::HashMap<String, u32> = [
-        ("env".to_string(), 0x00_000_000),
-        ("idblock".to_string(), 0x00_000_200),
-        ("uboot".to_string(), 0x00_000_400),
-        ("vnvm".to_string(), 0x00_000_800),
-        ("boot".to_string(), 0x00_000_A00),
-        ("oem".to_string(), 0x00_002_A00),
-        ("userdata".to_string(), 0x00_011_A00),
-        ("rootfs".to_string(), 0x00_016_A00),
+        ("env".to_string(), 0x0000_0000),
+        ("idblock".to_string(), 0x0000_0200),
+        ("uboot".to_string(), 0x0000_0400),
+        ("vnvm".to_string(), 0x0000_0800),
+        ("boot".to_string(), 0x0000_0A00),
+        ("oem".to_string(), 0x0000_2A00),
+        ("userdata".to_string(), 0x0001_1A00),
+        ("rootfs".to_string(), 0x0001_6A00),
     ]
     .iter()
     .cloned()

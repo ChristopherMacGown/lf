@@ -47,35 +47,35 @@ pub struct DeviceProfile {
 const RV1106_NAND_PARTITIONS: &[PartitionLayout] = &[
     PartitionLayout {
         name: "env",
-        sector_offset: 0x00_000_000,
+        sector_offset: 0x0000_0000,
     },
     PartitionLayout {
         name: "idblock",
-        sector_offset: 0x00_000_200, // 256K
+        sector_offset: 0x0000_0200, // 256K
     },
     PartitionLayout {
         name: "uboot",
-        sector_offset: 0x00_000_400, // 512K
+        sector_offset: 0x0000_0400, // 512K
     },
     PartitionLayout {
         name: "vnvm",
-        sector_offset: 0x00_000_800, // 1024K — vendor storage for /dev/vendor_storage
+        sector_offset: 0x0000_0800, // 1024K — vendor storage for /dev/vendor_storage
     },
     PartitionLayout {
         name: "boot",
-        sector_offset: 0x00_000_A00, // 1280K
+        sector_offset: 0x0000_0A00, // 1280K
     },
     PartitionLayout {
         name: "oem",
-        sector_offset: 0x00_002_A00, // 5376K
+        sector_offset: 0x0000_2A00, // 5376K
     },
     PartitionLayout {
         name: "userdata",
-        sector_offset: 0x00_011_A00, // 36096K
+        sector_offset: 0x0001_1A00, // 36096K
     },
     PartitionLayout {
         name: "rootfs",
-        sector_offset: 0x00_016_A00, // 46336K
+        sector_offset: 0x0001_6A00, // 46336K
     },
 ];
 
@@ -84,35 +84,35 @@ const RV1106_NAND_PARTITIONS: &[PartitionLayout] = &[
 const RV1103_NAND_PARTITIONS: &[PartitionLayout] = &[
     PartitionLayout {
         name: "env",
-        sector_offset: 0x00_000_000,
+        sector_offset: 0x0000_0000,
     },
     PartitionLayout {
         name: "idblock",
-        sector_offset: 0x00_000_200, // 256K
+        sector_offset: 0x0000_0200, // 256K
     },
     PartitionLayout {
         name: "uboot",
-        sector_offset: 0x00_000_400, // 512K
+        sector_offset: 0x0000_0400, // 512K
     },
     PartitionLayout {
         name: "vnvm",
-        sector_offset: 0x00_000_800, // 1024K — vendor storage for /dev/vendor_storage
+        sector_offset: 0x0000_0800, // 1024K — vendor storage for /dev/vendor_storage
     },
     PartitionLayout {
         name: "boot",
-        sector_offset: 0x00_000_A00, // 1280K
+        sector_offset: 0x0000_0A00, // 1280K
     },
     PartitionLayout {
         name: "oem",
-        sector_offset: 0x00_002_A00, // 5376K
+        sector_offset: 0x0000_2A00, // 5376K
     },
     PartitionLayout {
         name: "userdata",
-        sector_offset: 0x00_011_A00, // 36096K
+        sector_offset: 0x0001_1A00, // 36096K
     },
     PartitionLayout {
         name: "rootfs",
-        sector_offset: 0x00_014_A00, // 42240K
+        sector_offset: 0x0001_4A00, // 42240K
     },
 ];
 
@@ -120,31 +120,31 @@ const RV1103_NAND_PARTITIONS: &[PartitionLayout] = &[
 const SDCARD_PARTITIONS: &[PartitionLayout] = &[
     PartitionLayout {
         name: "env",
-        sector_offset: 0x00_000_000,
+        sector_offset: 0x0000_0000,
     },
     PartitionLayout {
         name: "idblock",
-        sector_offset: 0x00_000_040,
+        sector_offset: 0x0000_0040,
     },
     PartitionLayout {
         name: "uboot",
-        sector_offset: 0x00_000_440,
+        sector_offset: 0x0000_0440,
     },
     PartitionLayout {
         name: "boot",
-        sector_offset: 0x00_000_840,
+        sector_offset: 0x0000_0840,
     },
     PartitionLayout {
         name: "oem",
-        sector_offset: 0x00_010_840,
+        sector_offset: 0x0001_0840,
     },
     PartitionLayout {
         name: "userdata",
-        sector_offset: 0x00_110_840,
+        sector_offset: 0x0011_0840,
     },
     PartitionLayout {
         name: "rootfs",
-        sector_offset: 0x00_190_840,
+        sector_offset: 0x0019_0840,
     },
 ];
 
@@ -382,9 +382,9 @@ mod tests {
         assert_eq!(dev.flash_mb, Some(256));
 
         let pmap = partition_map(dev);
-        assert_eq!(pmap.get("vnvm"), Some(&0x00_000_800));
-        assert_eq!(pmap.get("boot"), Some(&0x00_000_A00));
-        assert_eq!(pmap.get("rootfs"), Some(&0x00_016_A00));
+        assert_eq!(pmap.get("vnvm"), Some(&0x0000_0800));
+        assert_eq!(pmap.get("boot"), Some(&0x0000_0A00));
+        assert_eq!(pmap.get("rootfs"), Some(&0x0001_6A00));
     }
 
     #[test]
@@ -395,8 +395,8 @@ mod tests {
         assert_eq!(dev.flash_mb, Some(128));
 
         let pmap = partition_map(dev);
-        assert_eq!(pmap.get("vnvm"), Some(&0x00_000_800));
-        assert_eq!(pmap.get("rootfs"), Some(&0x00_014_A00));
+        assert_eq!(pmap.get("vnvm"), Some(&0x0000_0800));
+        assert_eq!(pmap.get("rootfs"), Some(&0x0001_4A00));
     }
 
     #[test]

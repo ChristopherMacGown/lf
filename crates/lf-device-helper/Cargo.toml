@@ -1,5 +1,5 @@
 [package]
-name = "lf-vendor"
+name = "lf-device-helper"
 version = "0.1.0"
 edition = "2024"
 

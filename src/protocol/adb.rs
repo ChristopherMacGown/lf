@@ -5,7 +5,7 @@
 // Uses shell v1 (raw stream) — no shell_v2 multiplexing.
 
 use crate::error::{Error, Result};
-use crate::usb_protocol::ROCKCHIP_VID;
+use crate::protocol::rockusb::ROCKCHIP_VID;
 use rusb::{Context, DeviceHandle, UsbContext};
 use std::io::{self, Read, Write};
 use std::time::Duration;
@@ -145,7 +145,7 @@ impl AdbConn<Disconnected> {
 
             // Check path filter
             if let Some(path) = path_filter
-                && crate::usb_protocol::usb_path(&device) != path
+                && crate::protocol::rockusb::usb_path(&device) != path
             {
                 continue;
             }
@@ -354,7 +354,6 @@ impl AdbConn<Connected> {
     ///
     /// Uses the SYNC service: opens a "sync:" stream, then sends
     /// SEND → DATA chunks → DONE, and waits for OKAY/FAIL.
-    #[cfg(feature = "adb-vendor")]
     pub fn push_file(&self, data: &[u8], remote_path: &str) -> Result<()> {
         self.push_file_with_mode(data, remote_path, 0o100_755)
     }
@@ -788,11 +787,11 @@ mod tests {
     #[test]
     fn adb_msg_serialize_roundtrip() {
         let data = b"hello";
-        let msg = AdbMsg::new(A_CNXN, 0x01_000_000, 4096, data);
+        let msg = AdbMsg::new(A_CNXN, 0x0100_0000, 4096, data);
         let buf = msg.serialize();
         let parsed = AdbMsg::parse(&buf);
         assert_eq!(parsed.command, A_CNXN);
-        assert_eq!(parsed.arg0, 0x01_000_000);
+        assert_eq!(parsed.arg0, 0x0100_0000);
         assert_eq!(parsed.arg1, 4096);
         assert_eq!(parsed.data_length, 5);
         assert_eq!(parsed.magic, A_CNXN ^ 0xFFFF_FFFF);
@@ -835,6 +834,6 @@ mod tests {
         assert_eq!(AdbMsg::new(A_OKAY, 0, 0, &[]).cmd_name(), "OKAY");
         assert_eq!(AdbMsg::new(A_CLSE, 0, 0, &[]).cmd_name(), "CLSE");
         assert_eq!(AdbMsg::new(A_WRTE, 0, 0, &[]).cmd_name(), "WRTE");
-        assert_eq!(AdbMsg::new(0x12_345_678, 0, 0, &[]).cmd_name(), "????");
+        assert_eq!(AdbMsg::new(0x1234_5678, 0, 0, &[]).cmd_name(), "????");
     }
 }

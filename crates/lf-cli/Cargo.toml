@@ -1,0 +1,25 @@
+[package]
+name = "lf-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "lf"
+path = "src/main.rs"
+
+[features]
+default = ["device-helper"]
+device-helper = []
+
+[dependencies]
+lf = { path = "../.." }
+clap = { version = "4", features = ["env"] }
+clap_complete = "4"
+facet = "0.43"
+facet-json = "0.43"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

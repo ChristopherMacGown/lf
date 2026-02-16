@@ -1,21 +1,20 @@
 //! Luckfox flash tool - CLI application
 
-mod adb;
-mod build;
-mod config;
-mod crc16;
-mod devices;
-mod env;
-mod error;
-mod firmware;
-mod flash;
-mod loader;
-mod overlay;
-mod project;
-mod reporter;
-mod rootfs;
-mod sources;
-mod usb_protocol;
+use lf::build;
+use lf::build::env;
+use lf::build::loader;
+use lf::build::overlay;
+use lf::build::rootfs;
+use lf::config;
+use lf::devices;
+use lf::error;
+use lf::firmware;
+use lf::flash;
+use lf::project;
+use lf::protocol::adb;
+use lf::protocol::rockusb as usb_protocol;
+use lf::reporter;
+use lf::sources;
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -1905,16 +1904,16 @@ fn cmd_serial_write(value: &str, path: Option<&str>, serial: Option<&str>) {
 }
 
 /// Embedded lf-vendor ARM binary for ADB deployment.
-#[cfg(feature = "adb-vendor")]
+#[cfg(feature = "device-helper")]
 const LF_VENDOR_BIN: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/target/armv7-unknown-linux-musleabihf/release/lf-vendor"
+    "/../../target/armv7-unknown-linux-musleabihf/release/lf-vendor"
 ));
 
 const LF_VENDOR_REMOTE: &str = "/tmp/lf-vendor";
 
 fn adb_ensure_helper(conn: &adb::AdbConn<adb::Connected>) {
-    #[cfg(feature = "adb-vendor")]
+    #[cfg(feature = "device-helper")]
     {
         if let Err(e) = conn.push_file(LF_VENDOR_BIN, LF_VENDOR_REMOTE) {
             die_err(&e);
@@ -1922,7 +1921,7 @@ fn adb_ensure_helper(conn: &adb::AdbConn<adb::Connected>) {
         // Busybox adbd may ignore the SEND mode bits — ensure +x explicitly
         let _ = conn.run_command(&format!("chmod 755 {LF_VENDOR_REMOTE}"));
     }
-    #[cfg(not(feature = "adb-vendor"))]
+    #[cfg(not(feature = "device-helper"))]
     {
         let _ = conn;
         die(
@@ -1981,7 +1980,7 @@ fn adb_vendor_write(conn: &adb::AdbConn<adb::Connected>, id: u16, value: &str) {
 /// and calls the reboot syscall with RESTART2("loader"). This is more reliable
 /// than the ADB reboot service since busybox adbd doesn't support RESTART2.
 fn adb_reboot_to_loader(conn: &adb::AdbConn<adb::Connected>) {
-    #[cfg(feature = "adb-vendor")]
+    #[cfg(feature = "device-helper")]
     {
         if let Err(e) = conn.push_file(LF_VENDOR_BIN, LF_VENDOR_REMOTE) {
             die_err(&e);
@@ -1990,7 +1989,7 @@ fn adb_reboot_to_loader(conn: &adb::AdbConn<adb::Connected>) {
         // Ignore errors — device reboots mid-stream
         let _ = conn.run_command(&format!("{LF_VENDOR_REMOTE} reboot loader"));
     }
-    #[cfg(not(feature = "adb-vendor"))]
+    #[cfg(not(feature = "device-helper"))]
     {
         let _ = conn;
         die(

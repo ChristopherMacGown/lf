@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use crate::error::{Error, Result};
 use crate::firmware::{Firmware, FirmwareEntry};
 use crate::reporter::{Msg, Report, Reportable, Reporter};
-use crate::usb_protocol::{Device, FlashInfo, Loader};
+use crate::protocol::rockusb::{Device, FlashInfo, Loader};
 
 /// Options controlling flash behaviour.
 pub struct FlashOptions {

@@ -169,7 +169,7 @@ impl Device<Maskrom> {
     /// Send a data section via USB control transfers (maskrom vendor request).
     /// Handles alignment edge case, CRC-16 append, and 4096-byte chunking.
     fn send_vendor_request(&self, code: u16, data: &[u8], reporter: &Reporter) -> Result<()> {
-        use crate::crc16;
+        use crate::protocol::crc16;
 
         let ctrl_timeout = Duration::from_secs(30);
         let orig_len = data.len();

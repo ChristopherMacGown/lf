@@ -40,13 +40,27 @@ fn die_err(e: &error::Error) -> ! {
 }
 
 /// Find the project root and load its config, or die with a helpful message.
-fn load_project() -> (PathBuf, lf::project::ProjectConfig) {
-    let root = project::find_project_root().unwrap_or_else(|| {
-        die(
-            &"Could not find lf.toml. Run 'lf init' to create a new project.",
-            2,
-        )
-    });
+///
+/// If `project_dir` is `Some`, uses that directory directly (must contain `lf.toml`).
+/// Otherwise searches upward from the current directory.
+fn load_project(project_dir: Option<&str>) -> (PathBuf, lf::project::ProjectConfig) {
+    let root = project_dir.map_or_else(
+        || {
+            project::find_project_root().unwrap_or_else(|| {
+                die(
+                    &"Could not find lf.toml. Run 'lf init' to create a new project.",
+                    2,
+                )
+            })
+        },
+        |dir| {
+            let p = PathBuf::from(dir);
+            if !p.join("lf.toml").exists() {
+                die(&format!("No lf.toml found in {dir}"), 2);
+            }
+            p
+        },
+    );
     let config_path = root.join("lf.toml");
     let config = match project::load_config(&config_path) {
         Ok(cfg) => cfg,
@@ -569,8 +583,8 @@ fn cmd_build_env(device_name: &str, output: &str, extra_vars_str: &[String], rep
     reporter.complete(&format!("Environment image written to {output}"));
 }
 
-fn cmd_build_kernel(output_dir: Option<&str>, reporter: &Reporter) {
-    let (project_root, config) = load_project();
+fn cmd_build_kernel(output_dir: Option<&str>, project_dir: Option<&str>, reporter: &Reporter) {
+    let (project_root, config) = load_project(project_dir);
 
     let device_name = config.project.device.as_deref().unwrap_or_else(|| {
         if config.targets.len() == 1 {
@@ -653,10 +667,11 @@ fn cmd_build_project(
     target_name: Option<&str>,
     clean: bool,
     output_override: Option<&str>,
+    project_dir: Option<&str>,
     reporter: &Reporter,
 ) {
     // Find project root and load config
-    let (project_root, config) = load_project();
+    let (project_root, config) = load_project(project_dir);
 
     reporter.verbose(&format!("Project root: {}", project_root.display()));
 
@@ -892,7 +907,11 @@ fn build_target_uboot(
         "  Medium:    {}",
         device_profile.uboot_medium_fragment
     ));
-    reporter.verbose("  Rockusb:   always enabled");
+    let rockusb_note = match device_profile.boot_medium {
+        devices::BootMedium::SdCard => "enabled (U-Boot rockusb)",
+        devices::BootMedium::SpiNand => "via rkbin loader (download → rbrom → maskrom)",
+    };
+    reporter.verbose(&format!("  Rockusb:   {rockusb_note}"));
 
     match build::uboot::build_uboot(
         &uboot_src,
@@ -1186,10 +1205,20 @@ fn cmd_config(
     }
 }
 
-fn cmd_config_upgrade() {
-    let Some(root) = project::find_project_root() else {
-        die(&"No lf.toml found (not in a project directory)", 2);
-    };
+fn cmd_config_upgrade(project_dir: Option<&str>) {
+    let root = project_dir.map_or_else(
+        || {
+            project::find_project_root()
+                .unwrap_or_else(|| die(&"No lf.toml found (not in a project directory)", 2))
+        },
+        |dir| {
+            let p = PathBuf::from(dir);
+            if !p.join("lf.toml").exists() {
+                die(&format!("No lf.toml found in {dir}"), 2);
+            }
+            p
+        },
+    );
     let config_path = root.join("lf.toml");
 
     let upgrade = match project::plan_config_upgrade(&config_path) {
@@ -1320,8 +1349,8 @@ struct OverlaySyncJson {
     files: Vec<String>,
 }
 
-fn cmd_overlay_sync(reporter: &Reporter) {
-    let (root, config) = load_project();
+fn cmd_overlay_sync(project_dir: Option<&str>, reporter: &Reporter) {
+    let (root, config) = load_project(project_dir);
 
     let hostname = config
         .project
@@ -1396,16 +1425,16 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
-fn cmd_sources_fetch(reporter: &Reporter) {
-    let (_root, config) = load_project();
+fn cmd_sources_fetch(project_dir: Option<&str>, reporter: &Reporter) {
+    let (_root, config) = load_project(project_dir);
 
     if let Err(e) = sources::fetch_all(&config, reporter) {
         die_err(&e);
     }
 }
 
-fn cmd_sources_list(reporter: &Reporter) {
-    let (_root, config) = load_project();
+fn cmd_sources_list(project_dir: Option<&str>, reporter: &Reporter) {
+    let (_root, config) = load_project(project_dir);
 
     reporter.status("Sources (from lf.toml):");
     sources::list_sources(&config.sources, reporter);
@@ -2113,14 +2142,107 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn cmd_reset(path: Option<&str>, serial: Option<&str>, reporter: &Reporter) {
-    let dev = open_loader_or_die(path, serial);
-    report_device(&dev, reporter);
-
-    if let Err(e) = dev.reset_device(0x00) {
-        die_err(&e);
+fn cmd_reset(mode: &str, path: Option<&str>, serial: Option<&str>, reporter: &Reporter) {
+    // Try loader/maskrom device first (rockusb reset)
+    match usb_protocol::open_device(path, serial) {
+        Ok(usb_protocol::OpenedDevice::Loader(dev)) => {
+            report_device(&dev, reporter);
+            match mode {
+                "normal" => {
+                    if let Err(e) = dev.reset_device(0x00) {
+                        die_err(&e);
+                    }
+                }
+                "loader" => {
+                    reporter.status("Device already in loader mode");
+                    return;
+                }
+                "maskrom" => {
+                    die(
+                        &"Cannot enter maskrom from loader mode (use hardware BOOT button)",
+                        2,
+                    );
+                }
+                _ => unreachable!(),
+            }
+            reporter.complete("Device reset");
+            return;
+        }
+        Ok(usb_protocol::OpenedDevice::Maskrom(_)) => {
+            reporter.status("Device already in maskrom mode");
+            if mode != "maskrom" {
+                die(
+                    &format!("Device is in maskrom mode; cannot reset to {mode} without a boot loader"),
+                    2,
+                );
+            }
+            return;
+        }
+        Err(_) => {} // No rockusb device — try ADB below
     }
-    reporter.complete("Device reset");
+
+    // No loader/maskrom device — find a running device and reboot via ADB
+    let devices = match usb_protocol::list_devices() {
+        Ok(d) => d,
+        Err(e) => die_err(&e),
+    };
+
+    let running: Vec<_> = devices
+        .iter()
+        .filter(|d| d.mode == "running")
+        .filter(|d| match (serial, path) {
+            (Some(s), _) => d.serial.as_deref().is_some_and(|ds| ds.starts_with(s)),
+            (None, Some(p)) => d.path == p,
+            (None, None) => true,
+        })
+        .collect();
+
+    let target = match running.len() {
+        0 => {
+            die_err(&error::Error::Device(
+                "No Rockchip device found (maskrom, loader, or running)".to_string(),
+            ));
+        }
+        1 => &running[0],
+        n => {
+            die(
+                &format!(
+                    "Found {n} running devices; use --device or --serial to select one.\nRun `lf device list` to see available devices."
+                ),
+                3,
+            );
+        }
+    };
+
+    let usb_path = target.path.clone();
+    reporter.status(&format!(
+        "Found running device at path={usb_path}, rebooting to {mode} mode..."
+    ));
+
+    let conn = match adb::AdbConn::open(Some(&usb_path), None) {
+        Ok(c) => c,
+        Err(e) => die_err(&e),
+    };
+    let conn = match conn.connect() {
+        Ok(c) => c,
+        Err(e) => die_err(&e),
+    };
+
+    match mode {
+        "normal" => {
+            // Plain reboot — no boot mode register write
+            let _ = conn.run_command("reboot");
+        }
+        "loader" => {
+            adb_reboot_to_loader(&conn);
+        }
+        "maskrom" => {
+            adb_push_helper(&conn);
+            let _ = conn.run_command(&format!("{LF_VENDOR_REMOTE} reboot maskrom"));
+        }
+        _ => unreachable!(),
+    }
+    reporter.complete(&format!("Device rebooting to {mode} mode"));
 }
 
 // ── Command definition helpers (shared between canonical and alias locations) ──
@@ -2187,6 +2309,15 @@ fn build_cli() -> Command {
         .version(env!("CARGO_PKG_VERSION"))
         .subcommand_required(false)
         .arg_required_else_help(true)
+        .arg(
+            Arg::new("project")
+                .short('p')
+                .long("project")
+                .env("LF_PROJECT")
+                .help("Project directory containing lf.toml")
+                .global(true)
+                .value_name("DIR"),
+        )
         .arg(
             Arg::new("device")
                 .long("device")
@@ -2523,8 +2654,14 @@ fn build_cli() -> Command {
                 )
                 .subcommand(
                     Command::new("reset")
-                        .about("Reset device")
-                        .arg(serial_arg()),
+                        .about("Reset device (works in any mode: running, loader, maskrom)")
+                        .arg(serial_arg())
+                        .arg(
+                            Arg::new("mode")
+                                .value_parser(["normal", "loader", "maskrom"])
+                                .default_value("normal")
+                                .help("Target mode: normal (reboot), loader (rockusb), maskrom (bootrom)"),
+                        ),
                 )
                 .subcommand(
                     Command::new("wait-for-boot")
@@ -2761,6 +2898,7 @@ fn dispatch_pack(sub: &ArgMatches, reporter: &Reporter) {
 
 #[allow(clippy::too_many_lines, clippy::expect_used)] // expect() calls guarded by clap required(true)
 fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
+    let project = matches.get_one::<String>("project").map(String::as_str);
     let device = matches.get_one::<String>("device").map(String::as_str);
 
     // Validate --device looks like a USB port path (e.g. "1-2.3"), not a /dev/ path
@@ -2797,7 +2935,7 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                         let output = resolve_output(explicit, "$DEVICE/download.bin", profile);
                         cmd_build_loader(ini_file, profile, rkbin_base, &output, reporter);
                         if sub.get_flag("pack") {
-                            cmd_build_project(None, false, None, reporter);
+                            cmd_build_project(None, false, None, project, reporter);
                         } else {
                             let pkg = package_file_hint(Path::new(&output));
                             reporter.status(&format!(
@@ -2817,7 +2955,7 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                             .collect();
                         cmd_build_env(device_name, &output, &extra_vars, reporter);
                         if sub.get_flag("pack") {
-                            cmd_build_project(None, false, None, reporter);
+                            cmd_build_project(None, false, None, project, reporter);
                         } else {
                             let pkg = package_file_hint(Path::new(&output));
                             reporter.status(&format!(
@@ -2842,7 +2980,7 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                             }
                             (None, None) => {
                                 // No args: build from project config
-                                let (project_root, config) = load_project();
+                                let (project_root, config) = load_project(project);
                                 let target = &config.targets[0];
                                 let device_name = &target.device;
                                 let Some(device_profile) =
@@ -2888,14 +3026,14 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                         }
 
                         if sub.get_flag("pack") {
-                            cmd_build_project(None, false, None, reporter);
+                            cmd_build_project(None, false, None, project, reporter);
                         }
                     }
                     ("kernel", sub) => {
                         let output = sub.get_one::<String>("output").map(String::as_str);
-                        cmd_build_kernel(output, reporter);
+                        cmd_build_kernel(output, project, reporter);
                         if sub.get_flag("pack") {
-                            cmd_build_project(None, false, None, reporter);
+                            cmd_build_project(None, false, None, project, reporter);
                         } else {
                             // kernel output is a directory (build/<device>/), not a file
                             let pkg = output.map_or_else(
@@ -2913,7 +3051,7 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                 let target = sub.get_one::<String>("variant").map(String::as_str);
                 let clean = sub.get_flag("clean");
                 let output = sub.get_one::<String>("output").map(String::as_str);
-                cmd_build_project(target, clean, output, reporter);
+                cmd_build_project(target, clean, output, project, reporter);
             }
         }
         Some(("flash", sub)) => {
@@ -3010,7 +3148,8 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
             }
             Some(("reset", sub)) => {
                 let serial = sub.get_one::<String>("serial").map(String::as_str);
-                cmd_reset(device, serial, reporter);
+                let mode = sub.get_one::<String>("mode").expect("has default");
+                cmd_reset(mode, device, serial, reporter);
             }
             Some(("wait-for-boot", sub)) => {
                 let timeout = *sub.get_one::<u64>("timeout").expect("has default");
@@ -3037,24 +3176,24 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
             _ => unreachable!(),
         },
         Some(("sources", sub)) => match sub.subcommand() {
-            Some(("fetch", _)) => cmd_sources_fetch(reporter),
-            Some(("list", _)) => cmd_sources_list(reporter),
+            Some(("fetch", _)) => cmd_sources_fetch(project, reporter),
+            Some(("list", _)) => cmd_sources_list(project, reporter),
             _ => unreachable!(),
         },
         Some(("overlay", sub)) => match sub.subcommand() {
             Some(("sync", sub)) => {
                 if sub.get_flag("json") {
                     let json_reporter = Reporter::new(OutputMode::Json);
-                    cmd_overlay_sync(&json_reporter);
+                    cmd_overlay_sync(project, &json_reporter);
                 } else {
-                    cmd_overlay_sync(reporter);
+                    cmd_overlay_sync(project, reporter);
                 }
             }
             _ => unreachable!(),
         },
         Some(("config", sub)) => {
             if let Some(("upgrade", _)) = sub.subcommand() {
-                cmd_config_upgrade();
+                cmd_config_upgrade(project);
             } else {
                 let global = sub.get_flag("global");
                 let list = sub.get_flag("list");

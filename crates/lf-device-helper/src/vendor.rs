@@ -55,7 +55,7 @@ pub fn main(args: &[String]) {
 fn usage() -> ! {
     println!("Usage: lf-vendor read <id>");
     println!("       lf-vendor write <id> <hex-string>");
-    println!("       lf-vendor reboot [loader|maskrom]");
+    println!("       lf-vendor reboot [normal|loader|maskrom]");
     std::process::exit(1);
 }
 
@@ -156,11 +156,27 @@ const BOOT_BL_DOWNLOAD: u32 = 0x5242_C301; // "loader" — enters rockusb
 const BOOT_BROM_DOWNLOAD: u32 = 0xEF08_A53C; // "maskrom" — enters bootrom
 
 fn reboot_to_mode(mode: &str) {
+    if mode == "normal" {
+        println!("Rebooting (normal)...");
+        unsafe {
+            libc::sync();
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::reboot(libc::RB_AUTOBOOT);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            println!("reboot syscall only available on Linux");
+            std::process::exit(1);
+        }
+    }
+
     let magic = match mode {
         "loader" => BOOT_BL_DOWNLOAD,
         "maskrom" => BOOT_BROM_DOWNLOAD,
         _ => {
-            println!("Unknown reboot mode: {mode} (use 'loader' or 'maskrom')");
+            println!("Unknown reboot mode: {mode} (use 'normal', 'loader', or 'maskrom')");
             std::process::exit(1);
         }
     };

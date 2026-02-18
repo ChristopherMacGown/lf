@@ -1,13 +1,16 @@
-// Docker-based U-Boot compilation with rockusb always enabled
+// Docker-based U-Boot compilation with rockusb/download mode support
 
-use crate::devices::DeviceProfile;
+use crate::devices::{BootMedium, DeviceProfile};
 use crate::error::{Error, Result};
 use crate::reporter::Reporter;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Rockusb config fragment — always applied last so rockusb is guaranteed.
+/// Rockusb config fragment for eMMC/SD devices.
+///
+/// Enables U-Boot's built-in rockusb USB gadget so the `download` command
+/// can present the block device over USB directly.
 const ROCKUSB_FRAGMENT: &str = "\
 CONFIG_CMD_ROCKUSB=y
 CONFIG_USB_FUNCTION_ROCKUSB=y
@@ -22,6 +25,19 @@ CONFIG_USB_GADGET_PRODUCT_NUM=0x110c
 CONFIG_USB=y
 CONFIG_FASTBOOT_BUF_ADDR=0x800800
 CONFIG_FASTBOOT_BUF_SIZE=0x04000000
+";
+
+/// Download-mode config fragment for SPI-NAND devices.
+///
+/// Does NOT include CONFIG_CMD_ROCKUSB. On SPI-NAND, U-Boot's rockusb
+/// command hangs instead of failing cleanly, preventing the `download`
+/// command from falling through to `rbrom` (bootrom/maskrom mode).
+///
+/// Without CONFIG_CMD_ROCKUSB, the download path is:
+///   BOOT button / reboot loader → U-Boot `download` → `rbrom` → maskrom
+///   → host uploads rkbin loader (which has its own working rockusb) → loader mode
+const SPI_NAND_DOWNLOAD_FRAGMENT: &str = "\
+# SPI-NAND: rockusb disabled — download command falls through to rbrom
 ";
 
 const DOCKER_IMAGE: &str = "lf-uboot-builder";
@@ -269,17 +285,26 @@ fn generate_build_script(profile: &DeviceProfile, cross_compile: &str) -> String
     // directory inside rkbin during post-processing.
     script.push_str("cp -a /mnt/rkbin /build/rkbin\n");
 
-    // Write rockusb config fragment into configs/ so Kconfig merge finds it
-    script.push_str("cat > /build/u-boot/configs/lf-rockusb.config << 'ROCKUSB_EOF'\n");
-    script.push_str(ROCKUSB_FRAGMENT);
-    script.push_str("ROCKUSB_EOF\n");
+    // Write download-mode config fragment into configs/.
+    // SPI-NAND: omit CONFIG_CMD_ROCKUSB so `download` falls through to `rbrom`
+    // (maskrom). U-Boot's rockusb hangs on SPI-NAND instead of failing, which
+    // prevents the rbrom fallback. The rkbin loader uploaded during maskrom boot
+    // has its own rockusb that works with SPI-NAND.
+    // eMMC/SD: include full rockusb so U-Boot can present the block device directly.
+    let download_fragment = match profile.boot_medium {
+        BootMedium::SpiNand => SPI_NAND_DOWNLOAD_FRAGMENT,
+        BootMedium::SdCard => ROCKUSB_FRAGMENT,
+    };
+    script.push_str("cat > /build/u-boot/configs/lf-download.config << 'DL_EOF'\n");
+    script.push_str(download_fragment);
+    script.push_str("DL_EOF\n");
 
-    // Configure: base defconfig + medium fragment + rockusb (always last).
+    // Configure: base defconfig + medium fragment + download mode (always last).
     // Pipe yes "" to accept defaults for any new Kconfig symbols.
     let _ = write!(
         script,
         "cd /build/u-boot\n\
-         yes \"\" | make {defconfig} {medium} lf-rockusb.config\n",
+         yes \"\" | make {defconfig} {medium} lf-download.config\n",
         defconfig = profile.uboot_defconfig,
         medium = profile.uboot_medium_fragment,
     );
@@ -324,13 +349,18 @@ mod tests {
     }
 
     #[test]
-    fn generate_script_contains_defconfig() {
+    fn generate_script_spi_nand_no_rockusb() {
         let profile = devices::get_device("pico-pro-max").expect("device exists");
+        assert_eq!(profile.boot_medium, BootMedium::SpiNand);
         let script = generate_build_script(
             profile,
             "/mnt/toolchain/bin/arm-rockchip830-linux-uclibcgnueabihf-",
         );
-        assert!(script.contains("make rv1106_defconfig rk-sfc.config lf-rockusb.config"));
+        assert!(script.contains("make rv1106_defconfig rk-sfc.config lf-download.config"));
+        assert!(
+            !script.contains("CONFIG_CMD_ROCKUSB"),
+            "SPI-NAND builds must not include CONFIG_CMD_ROCKUSB"
+        );
         assert!(script.contains(
             "./make.sh CROSS_COMPILE=/mnt/toolchain/bin/arm-rockchip830-linux-uclibcgnueabihf-"
         ));
@@ -338,13 +368,18 @@ mod tests {
     }
 
     #[test]
-    fn generate_script_emmc_device() {
+    fn generate_script_emmc_has_rockusb() {
         let profile = devices::get_device("pico").expect("device exists");
+        assert_eq!(profile.boot_medium, BootMedium::SdCard);
         let script = generate_build_script(
             profile,
             "/mnt/toolchain/bin/arm-rockchip830-linux-uclibcgnueabihf-",
         );
         assert!(script.contains("rk-emmc.config"));
+        assert!(
+            script.contains("CONFIG_CMD_ROCKUSB=y"),
+            "eMMC/SD builds should include CONFIG_CMD_ROCKUSB"
+        );
     }
 
     #[test]

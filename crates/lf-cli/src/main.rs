@@ -69,6 +69,58 @@ fn load_project(project_dir: Option<&str>) -> (PathBuf, lf::project::ProjectConf
     (root, config)
 }
 
+/// Find the most recently built firmware image in the project's build directory.
+///
+/// Looks for `*-update.img` files and returns the one with the newest mtime.
+/// Dies if no project is found or no firmware images exist.
+fn resolve_project_firmware(project_dir: Option<&str>, reporter: &Reporter) -> String {
+    let (root, config) = load_project(project_dir);
+    let build_dir = root.join(
+        config
+            .build
+            .build_dir
+            .as_deref()
+            .unwrap_or_else(|| Path::new("build")),
+    );
+
+    let Ok(entries) = std::fs::read_dir(&build_dir) else {
+        die(
+            &format!(
+                "No build directory at {}. Run 'lf build' first.",
+                build_dir.display()
+            ),
+            2,
+        )
+    };
+
+    let newest = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            if name.ends_with("-update.img") {
+                let mtime = path.metadata().ok()?.modified().ok()?;
+                Some((path, mtime))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(_, mtime)| *mtime);
+
+    let (path, _) = newest.unwrap_or_else(|| {
+        die(
+            &format!(
+                "No *-update.img found in {}. Run 'lf build' first.",
+                build_dir.display()
+            ),
+            2,
+        )
+    });
+
+    reporter.status(&format!("Using {}", path.display()));
+    path.to_string_lossy().into_owned()
+}
+
 /// Print "Unknown device" with available profiles and exit.
 fn die_unknown_device(name: &str, reporter: &Reporter) -> ! {
     use std::fmt::Write as _;
@@ -2515,7 +2567,9 @@ fn build_cli() -> Command {
                         .action(ArgAction::SetTrue)
                         .help("Output JSONL (one event per line)"),
                 )
-                .arg(Arg::new("file").required(true).help("Firmware file path")),
+                .arg(Arg::new("file").help(
+                    "Firmware file path (default: most recent build in project)",
+                )),
         )
         .subcommand(
             Command::new("device")
@@ -3056,17 +3110,25 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
         }
         Some(("flash", sub)) => {
             let serial = sub.get_one::<String>("serial").map(String::as_str);
-            let file = sub.get_one::<String>("file").expect("required by clap");
+            let file = sub
+                .get_one::<String>("file")
+                .map(String::as_str)
+                .map_or_else(
+                    || resolve_project_firmware(project, reporter),
+                    String::from,
+                );
             let dry_run = sub.get_flag("dry-run");
             let skip_unchanged = sub.get_flag("skip-unchanged");
             let json = sub.get_flag("json");
             let flash_reporter = if json {
                 Reporter::new(OutputMode::Json)
             } else {
-                return cmd_flash(file, device, serial, dry_run, skip_unchanged, reporter);
+                return cmd_flash(
+                    &file, device, serial, dry_run, skip_unchanged, reporter,
+                );
             };
             cmd_flash(
-                file,
+                &file,
                 device,
                 serial,
                 dry_run,

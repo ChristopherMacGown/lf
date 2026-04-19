@@ -22,7 +22,7 @@ defconfig = "luckfox_rv1106_linux_defconfig"
 type = "alpine"
 version = "3.21"
 arch = "armv7"
-packages = ["openrc", "agetty", "dropbear", "unudhcpd", "mtd-utils-ubi"]
+packages = ["openrc", "agetty", "dropbear", "unudhcpd", "mtd-utils-ubi", "libgpiod"]
 init = "openrc"
 overlay = "overlay/"
 

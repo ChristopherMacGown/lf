@@ -4,6 +4,7 @@
 pub mod build;
 pub mod config;
 pub mod devices;
+pub mod doctor;
 pub mod error;
 pub mod firmware;
 pub mod flash;

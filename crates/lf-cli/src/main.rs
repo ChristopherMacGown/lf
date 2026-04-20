@@ -7,6 +7,7 @@ use lf::build::overlay;
 use lf::build::rootfs;
 use lf::config;
 use lf::devices;
+use lf::doctor;
 use lf::error;
 use lf::firmware;
 use lf::flash;
@@ -720,6 +721,7 @@ fn cmd_build_project(
     clean: bool,
     output_override: Option<&str>,
     project_dir: Option<&str>,
+    skip_preflight: bool,
     reporter: &Reporter,
 ) {
     // Find project root and load config
@@ -727,15 +729,15 @@ fn cmd_build_project(
 
     reporter.verbose(&format!("Project root: {}", project_root.display()));
 
-    // Check that configured sources exist
-    let missing = sources::check_sources(&config.sources);
-    if !missing.is_empty() {
-        for src in &missing {
-            eprintln!("Error: {} not found at {}", src.name, src.path.display());
-            eprintln!("  {}", src.fetch_hint);
+    // Preflight: covers source existence + docker/buildx/binfmt + mtd-utils.
+    if !skip_preflight {
+        let ctx = doctor::CheckContext {
+            project: Some(&config),
+            project_root: Some(project_root.as_path()),
+        };
+        if let Err(e) = doctor::preflight(&ctx, reporter) {
+            die_err(&e);
         }
-        eprintln!("\nRun `lf sources fetch` to download all missing sources.");
-        std::process::exit(2);
     }
 
     // Determine which targets to build
@@ -1339,6 +1341,71 @@ fn cmd_config_upgrade(project_dir: Option<&str>) {
     eprintln!("\nApply with: lf config upgrade | patch lf.toml");
 }
 
+#[allow(clippy::option_if_let_else)] // match is clearer; arms die on error
+fn cmd_doctor(fix: bool, project_dir: Option<&str>, reporter: &Reporter) {
+    // Try to load a project; missing is not fatal — the env checks still run.
+    let project_bundle: Option<(PathBuf, project::ProjectConfig)> = match project_dir {
+        Some(dir) => {
+            let p = PathBuf::from(dir);
+            if !p.join("lf.toml").exists() {
+                die(&format!("No lf.toml found in {dir}"), 2);
+            }
+            match project::load_config(&p.join("lf.toml")) {
+                Ok(cfg) => Some((p, cfg)),
+                Err(e) => die_err(&e),
+            }
+        }
+        None => project::find_project_root().and_then(|root| {
+            project::load_config(&root.join("lf.toml"))
+                .ok()
+                .map(|cfg| (root, cfg))
+        }),
+    };
+
+    let (project_root_opt, config_opt): (Option<&Path>, Option<&project::ProjectConfig>) =
+        match &project_bundle {
+            Some((root, cfg)) => (Some(root.as_path()), Some(cfg)),
+            None => (None, None),
+        };
+
+    let ctx = doctor::CheckContext {
+        project: config_opt,
+        project_root: project_root_opt,
+    };
+
+    reporter.status("Running lf doctor...");
+    let report = doctor::run(doctor::Scope::Build, &ctx);
+
+    for r in &report.reports {
+        doctor::render_outcome(r, reporter);
+    }
+
+    let summary = format!(
+        "{} ok, {} problem(s), {} skipped",
+        report.ok_count(),
+        report.problem_count(),
+        report.skipped_count()
+    );
+    reporter.complete(&summary);
+
+    if fix {
+        if report.problem_count() == 0 {
+            reporter.complete("Nothing to fix.");
+            return;
+        }
+        reporter.status("Applying auto-remediations...");
+        if let Err(e) = doctor::apply_fixes(&ctx, &report, reporter) {
+            die_err(&e);
+        }
+        reporter.complete("Fixes applied. Re-run `lf doctor` to verify.");
+        return;
+    }
+
+    if report.has_errors() {
+        std::process::exit(2);
+    }
+}
+
 fn cmd_init(name: &str, device: &str, fetch: bool, reporter: &Reporter) {
     // Validate device exists
     let Some(profile) = devices::get_device(device) else {
@@ -1361,7 +1428,13 @@ fn cmd_init(name: &str, device: &str, fetch: bool, reporter: &Reporter) {
 
     // Write overlay files (embedded templates + device-specific link_mount)
     let overlay_dir = project_dir.join("overlay");
-    if let Err(e) = overlay::write_overlay(&overlay_dir, name, overlay::DEFAULT_IP, profile, helper_bin()) {
+    if let Err(e) = overlay::write_overlay(
+        &overlay_dir,
+        name,
+        overlay::DEFAULT_IP,
+        profile,
+        helper_bin(),
+    ) {
         die(&format!("Failed to write overlay files: {e}"), 1);
     }
 
@@ -1409,11 +1482,7 @@ fn cmd_overlay_sync(project_dir: Option<&str>, reporter: &Reporter) {
         .hostname
         .as_deref()
         .unwrap_or(&config.project.name);
-    let ip = config
-        .project
-        .ip
-        .as_deref()
-        .unwrap_or(overlay::DEFAULT_IP);
+    let ip = config.project.ip.as_deref().unwrap_or(overlay::DEFAULT_IP);
 
     let device_name = config.project.device.as_deref().unwrap_or_else(|| {
         if config.targets.len() == 1 {
@@ -2224,7 +2293,9 @@ fn cmd_reset(mode: &str, path: Option<&str>, serial: Option<&str>, reporter: &Re
             reporter.status("Device already in maskrom mode");
             if mode != "maskrom" {
                 die(
-                    &format!("Device is in maskrom mode; cannot reset to {mode} without a boot loader"),
+                    &format!(
+                        "Device is in maskrom mode; cannot reset to {mode} without a boot loader"
+                    ),
                     2,
                 );
             }
@@ -2444,6 +2515,12 @@ fn build_cli() -> Command {
                         .short('o')
                         .long("output")
                         .help("Override firmware image output path"),
+                )
+                .arg(
+                    Arg::new("skip-preflight")
+                        .long("skip-preflight")
+                        .action(ArgAction::SetTrue)
+                        .help("Skip the `lf doctor` preflight checks before building"),
                 )
                 .subcommand(
                     Command::new("loader")
@@ -2870,6 +2947,21 @@ fn build_cli() -> Command {
                         .help("Target shell"),
                 ),
         )
+        .subcommand(
+            Command::new("doctor")
+                .about("Diagnose build-environment issues")
+                .long_about(
+                    "Run a series of environment and project checks used before `lf build`.\n\n\
+                     Reports structured problems with copy-pasteable remediation. Never \
+                     mutates system state unless `--fix` is given.",
+                )
+                .arg(
+                    Arg::new("fix")
+                        .long("fix")
+                        .action(ArgAction::SetTrue)
+                        .help("Apply auto-remediations for any check that supports them"),
+                ),
+        )
         // ── Convenience aliases ──
         .subcommand(
             device_list_command("ls").about("List connected devices (alias for `device list`)"),
@@ -2989,7 +3081,7 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                         let output = resolve_output(explicit, "$DEVICE/download.bin", profile);
                         cmd_build_loader(ini_file, profile, rkbin_base, &output, reporter);
                         if sub.get_flag("pack") {
-                            cmd_build_project(None, false, None, project, reporter);
+                            cmd_build_project(None, false, None, project, false, reporter);
                         } else {
                             let pkg = package_file_hint(Path::new(&output));
                             reporter.status(&format!(
@@ -3009,7 +3101,7 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                             .collect();
                         cmd_build_env(device_name, &output, &extra_vars, reporter);
                         if sub.get_flag("pack") {
-                            cmd_build_project(None, false, None, project, reporter);
+                            cmd_build_project(None, false, None, project, false, reporter);
                         } else {
                             let pkg = package_file_hint(Path::new(&output));
                             reporter.status(&format!(
@@ -3037,21 +3129,16 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                                 let (project_root, config) = load_project(project);
                                 let target = &config.targets[0];
                                 let device_name = &target.device;
-                                let Some(device_profile) =
-                                    devices::get_device(device_name)
-                                else {
+                                let Some(device_profile) = devices::get_device(device_name) else {
                                     die_unknown_device(device_name, reporter);
                                 };
-                                let target_build_dir =
-                                    project_root.join("build").join(device_name);
+                                let target_build_dir = project_root.join("build").join(device_name);
                                 std::fs::create_dir_all(&target_build_dir).unwrap_or_else(|e| {
                                     die(&format!("Failed to create build dir: {e}"), 1);
                                 });
                                 let rootfs_name = target.rootfs.as_deref().unwrap_or("default");
-                                let rootfs_config = config
-                                    .rootfs
-                                    .get(rootfs_name)
-                                    .unwrap_or_else(|| {
+                                let rootfs_config =
+                                    config.rootfs.get(rootfs_name).unwrap_or_else(|| {
                                         die(
                                             &format!(
                                                 "Rootfs config '{rootfs_name}' not found in lf.toml"
@@ -3080,14 +3167,14 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                         }
 
                         if sub.get_flag("pack") {
-                            cmd_build_project(None, false, None, project, reporter);
+                            cmd_build_project(None, false, None, project, false, reporter);
                         }
                     }
                     ("kernel", sub) => {
                         let output = sub.get_one::<String>("output").map(String::as_str);
                         cmd_build_kernel(output, project, reporter);
                         if sub.get_flag("pack") {
-                            cmd_build_project(None, false, None, project, reporter);
+                            cmd_build_project(None, false, None, project, false, reporter);
                         } else {
                             // kernel output is a directory (build/<device>/), not a file
                             let pkg = output.map_or_else(
@@ -3105,7 +3192,8 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
                 let target = sub.get_one::<String>("variant").map(String::as_str);
                 let clean = sub.get_flag("clean");
                 let output = sub.get_one::<String>("output").map(String::as_str);
-                cmd_build_project(target, clean, output, project, reporter);
+                let skip_preflight = sub.get_flag("skip-preflight");
+                cmd_build_project(target, clean, output, project, skip_preflight, reporter);
             }
         }
         Some(("flash", sub)) => {
@@ -3113,19 +3201,14 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
             let file = sub
                 .get_one::<String>("file")
                 .map(String::as_str)
-                .map_or_else(
-                    || resolve_project_firmware(project, reporter),
-                    String::from,
-                );
+                .map_or_else(|| resolve_project_firmware(project, reporter), String::from);
             let dry_run = sub.get_flag("dry-run");
             let skip_unchanged = sub.get_flag("skip-unchanged");
             let json = sub.get_flag("json");
             let flash_reporter = if json {
                 Reporter::new(OutputMode::Json)
             } else {
-                return cmd_flash(
-                    &file, device, serial, dry_run, skip_unchanged, reporter,
-                );
+                return cmd_flash(&file, device, serial, dry_run, skip_unchanged, reporter);
             };
             cmd_flash(
                 &file,
@@ -3268,6 +3351,10 @@ fn dispatch(matches: &ArgMatches, reporter: &Reporter) {
         Some(("completions", sub)) => {
             let shell = sub.get_one::<String>("shell").expect("required by clap");
             cmd_completions(shell);
+        }
+        Some(("doctor", sub)) => {
+            let fix = sub.get_flag("fix");
+            cmd_doctor(fix, project, reporter);
         }
         // Aliases
         Some(("ls", sub)) => dispatch_device_list(sub, reporter),
